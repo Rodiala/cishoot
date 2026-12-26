@@ -261,7 +261,7 @@ pub fn text_pill_padding(size: f32) -> (f32, f32, f32, f32) {
     (pad_x, pad_y, radius, line_h)
 }
 
-unsafe fn measure_line_width(
+pub(crate) unsafe fn measure_line_width(
     g: *mut GpGraphics,
     line: &str,
     font: *const GpFont,
@@ -481,6 +481,43 @@ pub unsafe fn draw_text_pill(
     (bx, by, box_w, box_h)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlurMode {
+    Mosaic,
+    Solid,
+}
+
+#[derive(Clone, Copy)]
+pub struct PixelSource<'a> {
+    pub pixels: &'a [u8],
+    pub width: i32,
+    pub height: i32,
+}
+
+pub struct RenderContext<'a> {
+    pub ox: f32,
+    pub oy: f32,
+    pub src: Option<PixelSource<'a>>,
+    pub crop: Option<(f32, f32, f32, f32)>,
+    pub hide_instruction_idx: Option<usize>,
+    pub hide_text_idx: Option<usize>,
+    pub draw_instruction_bubbles: bool,
+}
+
+impl Default for RenderContext<'_> {
+    fn default() -> Self {
+        Self {
+            ox: 0.0,
+            oy: 0.0,
+            src: None,
+            crop: None,
+            hide_instruction_idx: None,
+            hide_text_idx: None,
+            draw_instruction_bubbles: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Annotation {
     Pen {
@@ -511,12 +548,730 @@ pub enum Annotation {
         color: u32,
         width: f32,
     },
+    Blur {
+        start: (f32, f32),
+        end: (f32, f32),
+        color: u32,
+        mode: BlurMode,
+    },
+    Instruction {
+        num: u32,
+        pos: (f32, f32),
+        tail: Option<(f32, f32)>,
+        color: u32,
+        comment: String,
+    },
     Text {
         pos: (f32, f32),
         text: String,
         color: u32,
         size: f32,
     },
+}
+
+pub const INSTRUCTION_MAX_NUM: u32 = 99;
+pub const INSTRUCTION_BADGE_H: f32 = 30.0;
+pub const INSTRUCTION_TAIL_MIN: f32 = 18.0;
+
+const MOSAIC_RING: i32 = 3;
+const MOSAIC_NOISE: f32 = 22.0;
+
+const BUBBLE_FONT_PX: f32 = 14.0;
+const BUBBLE_MAX_W: f32 = 300.0;
+const BUBBLE_PAD_X: f32 = 12.0;
+const BUBBLE_PAD_Y: f32 = 6.0;
+const BUBBLE_LINE_H: f32 = 19.0;
+const BUBBLE_GAP: f32 = 5.0;
+const BUBBLE_MARGIN: f32 = 4.0;
+const BUBBLE_SEP: f32 = 3.0;
+const BUBBLE_RADIUS: f32 = 8.0;
+
+#[derive(Debug, Clone)]
+pub struct MosaicGrid {
+    pub cols: i32,
+    pub rows: i32,
+    pub cell: i32,
+    pub bgra: Vec<u8>,
+}
+
+pub fn mosaic_cell_size(w: f32, h: f32) -> i32 {
+    (w.min(h) / 3.0).min(16.0).floor().max(8.0) as i32
+}
+
+pub fn outward_int_rect(start: (f32, f32), end: (f32, f32)) -> (i32, i32, i32, i32) {
+    let x0 = start.0.min(end.0).floor() as i32;
+    let y0 = start.1.min(end.1).floor() as i32;
+    let x1 = start.0.max(end.0).ceil() as i32;
+    let y1 = start.1.max(end.1).ceil() as i32;
+    (x0, y0, x1, y1)
+}
+
+fn rect_contains_i(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+}
+
+fn mosaic_hash(a: i32, b: i32, c: i32) -> f32 {
+    let mut h = (a ^ 0x9e37_79b9u32 as i32)
+        .wrapping_mul(0x85eb_ca6bu32 as i32)
+        ^ (b ^ 0xc2b2_ae35u32 as i32).wrapping_mul(0x27d4_eb2fu32 as i32)
+        ^ c.wrapping_mul(0x1656_67b1u32 as i32);
+    h = (h ^ ((h as u32) >> 15) as i32).wrapping_mul(0x2c1b_3c6du32 as i32);
+    h = (h ^ ((h as u32) >> 12) as i32).wrapping_mul(0x297a_2d39u32 as i32);
+    let u = (h ^ ((h as u32) >> 15) as i32) as u32;
+    (u as f32) / 4_294_967_296.0
+}
+
+fn fill_ring_gaps(samples: &mut [Option<[f32; 3]>]) {
+    if samples.iter().all(|s| s.is_none()) {
+        return;
+    }
+    let orig = samples.to_vec();
+    for (i, slot) in samples.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        for d in 1..orig.len() {
+            let left = i.checked_sub(d).and_then(|idx| orig[idx]);
+            let right = orig.get(i + d).copied().flatten();
+            if let Some(near) = left.or(right) {
+                *slot = Some(near);
+                break;
+            }
+        }
+    }
+}
+
+/// Builds an irreversible mosaic from a thin outer pixel ring plus deterministic noise.
+/// Pixels inside `rect` or any rect in `exclude` are never read.
+pub fn compute_mosaic(
+    src: PixelSource<'_>,
+    rect: (i32, i32, i32, i32),
+    cell: i32,
+    exclude: &[(i32, i32, i32, i32)],
+) -> MosaicGrid {
+    let cell = cell.max(1);
+    let rw = (rect.2 - rect.0).max(1);
+    let rh = (rect.3 - rect.1).max(1);
+    let cols = (rw + cell - 1) / cell;
+    let rows = (rh + cell - 1) / cell;
+    let stride = (src.width as usize) * 4;
+
+    let allowed = |x: i32, y: i32| -> bool {
+        if x < 0 || y < 0 || x >= src.width || y >= src.height {
+            return false;
+        }
+        if rect_contains_i(rect, x, y) || exclude.iter().any(|&ex| rect_contains_i(ex, x, y)) {
+            return false;
+        }
+        true
+    };
+
+    let average = |xa: i32, xb: i32, ya: i32, yb: i32| -> Option<[f32; 3]> {
+        let mut n = 0u32;
+        let mut rs = 0.0f32;
+        let mut gs = 0.0f32;
+        let mut bs = 0.0f32;
+        for y in ya..yb {
+            for x in xa..xb {
+                if !allowed(x, y) {
+                    continue;
+                }
+                let off = (y as usize) * stride + (x as usize) * 4;
+                if off + 2 < src.pixels.len() {
+                    bs += src.pixels[off] as f32;
+                    gs += src.pixels[off + 1] as f32;
+                    rs += src.pixels[off + 2] as f32;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            None
+        } else {
+            let inv = 1.0 / (n as f32);
+            Some([rs * inv, gs * inv, bs * inv])
+        }
+    };
+
+    let mut top = Vec::with_capacity(cols as usize);
+    let mut bottom = Vec::with_capacity(cols as usize);
+    for i in 0..cols {
+        let xa = rect.0 + i * cell;
+        let xb = (xa + cell).min(rect.2);
+        top.push(average(xa, xb, rect.1 - MOSAIC_RING, rect.1));
+        bottom.push(average(xa, xb, rect.3, rect.3 + MOSAIC_RING));
+    }
+    let mut left = Vec::with_capacity(rows as usize);
+    let mut right = Vec::with_capacity(rows as usize);
+    for j in 0..rows {
+        let ya = rect.1 + j * cell;
+        let yb = (ya + cell).min(rect.3);
+        left.push(average(rect.0 - MOSAIC_RING, rect.0, ya, yb));
+        right.push(average(rect.2, rect.2 + MOSAIC_RING, ya, yb));
+    }
+    fill_ring_gaps(&mut top);
+    fill_ring_gaps(&mut bottom);
+    fill_ring_gaps(&mut left);
+    fill_ring_gaps(&mut right);
+
+    let seed = rect.0.wrapping_mul(73_856_093)
+        ^ rect.1.wrapping_mul(19_349_663)
+        ^ rw.wrapping_mul(83_492_791)
+        ^ rh;
+    let mut bgra = vec![0u8; (cols * rows * 4) as usize];
+    for j in 0..rows {
+        let v = (j as f32 + 0.5) / (rows as f32);
+        for i in 0..cols {
+            let u = (i as f32 + 0.5) / (cols as f32);
+            let candidates = [
+                (top[i as usize], v),
+                (bottom[i as usize], 1.0 - v),
+                (left[j as usize], u),
+                (right[j as usize], 1.0 - u),
+            ];
+            let mut wsum = 0.0f32;
+            let mut c = [0.0f32; 3];
+            for (color, dist) in candidates {
+                let Some(rgb) = color else { continue };
+                let denom = dist + 0.05;
+                let w = 1.0 / (denom * denom);
+                c[0] += rgb[0] * w;
+                c[1] += rgb[1] * w;
+                c[2] += rgb[2] * w;
+                wsum += w;
+            }
+            let base = if wsum > 0.0 {
+                [c[0] / wsum, c[1] / wsum, c[2] / wsum]
+            } else {
+                [128.0, 128.0, 128.0]
+            };
+            let min_lo = -base[0].min(base[1]).min(base[2]);
+            let max_hi = 255.0 - base[0].max(base[1]).max(base[2]);
+            let span = (max_hi - min_lo).min(MOSAIC_NOISE * 2.0);
+            let mut lo = (-MOSAIC_NOISE).max(min_lo);
+            if lo + span > max_hi {
+                lo = max_hi - span;
+            }
+            let d = lo + mosaic_hash(i, j, seed) * span;
+            let off = ((j * cols + i) * 4) as usize;
+            bgra[off] = (base[2] + d).round().clamp(0.0, 255.0) as u8;
+            bgra[off + 1] = (base[1] + d).round().clamp(0.0, 255.0) as u8;
+            bgra[off + 2] = (base[0] + d).round().clamp(0.0, 255.0) as u8;
+            bgra[off + 3] = 255;
+        }
+    }
+    MosaicGrid { cols, rows, cell, bgra }
+}
+
+pub fn contrast_text_color(argb: u32) -> u32 {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    if (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 > 0.6 {
+        0xFF_000000
+    } else {
+        0xFF_FFFFFF
+    }
+}
+
+pub fn instruction_badge_metrics(num: u32) -> (f32, f32, f32) {
+    let digits = num.to_string().len();
+    let h = INSTRUCTION_BADGE_H;
+    let w = if digits <= 2 { h } else { h + (digits as f32 - 2.0) * 8.0 };
+    (w, h, h / 11.5)
+}
+
+pub fn instruction_badge_rect(pos: (f32, f32), num: u32) -> (f32, f32, f32, f32) {
+    let (w, h, _) = instruction_badge_metrics(num);
+    (pos.0 - w * 0.5, pos.1 - h * 0.5, w, h)
+}
+
+pub fn next_instruction_num(annotations: &[Annotation]) -> u32 {
+    let max = annotations
+        .iter()
+        .filter_map(|a| match a {
+            Annotation::Instruction { num, .. } => Some(*num),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    (max + 1).min(INSTRUCTION_MAX_NUM)
+}
+
+pub struct ArrowHead {
+    pub tip: PointF,
+    pub left: PointF,
+    pub right: PointF,
+    pub shaft_end: PointF,
+    pub width: f32,
+}
+
+pub fn instruction_tail_geometry(from: (f32, f32), to: (f32, f32)) -> Option<ArrowHead> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = dx.hypot(dy);
+    if len <= 1.0 {
+        return None;
+    }
+    let mut head_len = 14.0f32;
+    let mut head_w = 13.0f32;
+    if head_len > len * 0.6 {
+        let k = (len * 0.6) / head_len;
+        head_len *= k;
+        head_w *= k;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let bx = to.0 - ux * head_len;
+    let by = to.1 - uy * head_len;
+    let half = head_w * 0.5;
+    Some(ArrowHead {
+        tip: PointF { x: to.0, y: to.1 },
+        left: PointF { x: bx - uy * half, y: by + ux * half },
+        right: PointF { x: bx + uy * half, y: by - ux * half },
+        shaft_end: PointF { x: bx + ux * head_len * 0.35, y: by + uy * head_len * 0.35 },
+        width: 3.5,
+    })
+}
+
+pub fn wrap_text_lines<F: FnMut(&str) -> f32>(text: &str, max_w: f32, mut measure: F) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", line, word)
+        };
+        if measure(&candidate) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if measure(word) <= max_w {
+            line = word.to_string();
+            continue;
+        }
+        let mut chunk = String::new();
+        for ch in word.chars() {
+            let mut next = chunk.clone();
+            next.push(ch);
+            if !chunk.is_empty() && measure(&next) > max_w {
+                lines.push(std::mem::take(&mut chunk));
+            }
+            chunk.push(ch);
+        }
+        line = chunk;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BubbleSide {
+    Right,
+    Left,
+    Below,
+    Above,
+}
+
+#[derive(Clone)]
+pub struct BubbleLayout {
+    pub box_rect: (f32, f32, f32, f32),
+    pub lines: Vec<String>,
+}
+
+fn frect_intersects(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+fn frect_inside(r: (f32, f32, f32, f32), room: (f32, f32, f32, f32)) -> bool {
+    let e = 0.01;
+    r.0 >= room.0 - e
+        && r.1 >= room.1 - e
+        && r.0 + r.2 <= room.0 + room.2 + e
+        && r.1 + r.3 <= room.1 + room.3 + e
+}
+
+fn frect_overlap_area(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
+    let w = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+    let h = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+fn frect_inflate(r: (f32, f32, f32, f32), pad: f32) -> (f32, f32, f32, f32) {
+    (r.0 - pad, r.1 - pad, r.2 + pad * 2.0, r.3 + pad * 2.0)
+}
+
+fn bubble_side_order(pos: (f32, f32), tail: Option<(f32, f32)>) -> [BubbleSide; 4] {
+    let base = [BubbleSide::Right, BubbleSide::Left, BubbleSide::Below, BubbleSide::Above];
+    let Some(t) = tail else { return base };
+    let dx = t.0 - pos.0;
+    let dy = t.1 - pos.1;
+    let towards = if dx.abs() >= dy.abs() {
+        if dx > 0.0 { BubbleSide::Right } else { BubbleSide::Left }
+    } else if dy > 0.0 {
+        BubbleSide::Below
+    } else {
+        BubbleSide::Above
+    };
+    let mut out = [BubbleSide::Right; 4];
+    let mut k = 0;
+    for s in base {
+        if s != towards {
+            out[k] = s;
+            k += 1;
+        }
+    }
+    out[3] = towards;
+    out
+}
+
+fn place_bubble<F: FnMut(&str) -> f32>(
+    num: u32,
+    pos: (f32, f32),
+    tail: Option<(f32, f32)>,
+    comment: &str,
+    crop: (f32, f32, f32, f32),
+    obstacles: &[(f32, f32, f32, f32)],
+    mut measure: F,
+) -> Option<BubbleLayout> {
+    let text = comment.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let room = (
+        crop.0 + BUBBLE_MARGIN,
+        crop.1 + BUBBLE_MARGIN,
+        (crop.2 - 2.0 * BUBBLE_MARGIN).max(0.0),
+        (crop.3 - 2.0 * BUBBLE_MARGIN).max(0.0),
+    );
+    let max_text_w = (BUBBLE_MAX_W.min(room.2) - 2.0 * BUBBLE_PAD_X).max(BUBBLE_FONT_PX * 3.0);
+    let max_lines = ((room.3 - 2.0 * BUBBLE_PAD_Y) / BUBBLE_LINE_H).floor().max(1.0) as usize;
+    let mut lines = wrap_text_lines(text, max_text_w, &mut measure);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            while !last.is_empty() && measure(&format!("{}…", last)) > max_text_w {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    let text_w = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
+    let w = (text_w + 2.0 * BUBBLE_PAD_X).ceil();
+    let h = (lines.len() as f32) * BUBBLE_LINE_H + 2.0 * BUBBLE_PAD_Y;
+
+    let badge = instruction_badge_rect(pos, num);
+    let cx = badge.0 + badge.2 * 0.5;
+    let cy = badge.1 + badge.3 * 0.5;
+    let slide_x = |x: f32| x.clamp(room.0, (room.0 + room.2 - w).max(room.0));
+    let slide_y = |y: f32| y.clamp(room.1, (room.1 + room.3 - h).max(room.1));
+    let at = |side: BubbleSide| -> (f32, f32, f32, f32) {
+        match side {
+            BubbleSide::Right => (badge.0 + badge.2 + BUBBLE_GAP, slide_y(cy - h * 0.5), w, h),
+            BubbleSide::Left => (badge.0 - BUBBLE_GAP - w, slide_y(cy - h * 0.5), w, h),
+            BubbleSide::Below => (slide_x(cx - w * 0.5), badge.1 + badge.3 + BUBBLE_GAP, w, h),
+            BubbleSide::Above => (slide_x(cx - w * 0.5), badge.1 - BUBBLE_GAP - h, w, h),
+        }
+    };
+
+    let blocked: Vec<(f32, f32, f32, f32)> = obstacles.iter().map(|&o| frect_inflate(o, BUBBLE_SEP)).collect();
+    let sides = bubble_side_order(pos, tail);
+    let mut candidates = Vec::with_capacity(sides.len() + 8);
+    for side in sides {
+        candidates.push(at(side));
+    }
+    for side in sides {
+        let base = at(side);
+        let across = matches!(side, BubbleSide::Above | BubbleSide::Below);
+        let (lo, hi) = if across {
+            (badge.0 - w, badge.0 + badge.2)
+        } else {
+            (badge.1 - h, badge.1 + badge.3)
+        };
+        let start = if across { base.0 } else { base.1 };
+        let mut stops = Vec::new();
+        for &o in &blocked {
+            let overlaps_lane = if across {
+                o.1 < base.1 + h && o.1 + o.3 > base.1
+            } else {
+                o.0 < base.0 + w && o.0 + o.2 > base.0
+            };
+            if !overlaps_lane {
+                continue;
+            }
+            let pair = if across { [o.0 + o.2, o.0 - w] } else { [o.1 + o.3, o.1 - h] };
+            for raw in pair {
+                let v = if across { slide_x(raw.clamp(lo, hi)) } else { slide_y(raw.clamp(lo, hi)) };
+                if (v - start).abs() > 0.5 && stops.iter().all(|&p: &f32| (p - v).abs() > 0.5) {
+                    stops.push(v);
+                }
+            }
+        }
+        stops.sort_by(|a, b| (a - start).abs().total_cmp(&(b - start).abs()));
+        for v in stops {
+            let cand = if across { (v, base.1, w, h) } else { (base.0, v, w, h) };
+            candidates.push(cand);
+        }
+    }
+
+    if let Some(&free) = candidates
+        .iter()
+        .find(|&&b| frect_inside(b, room) && !blocked.iter().any(|&o| frect_intersects(b, o)))
+    {
+        return Some(BubbleLayout { box_rect: free, lines });
+    }
+    let mut best: Option<((f32, f32, f32, f32), f32)> = None;
+    for &c in &candidates {
+        let clamped = (slide_x(c.0), slide_y(c.1), w, h);
+        if frect_intersects(clamped, badge) {
+            continue;
+        }
+        let cost: f32 = obstacles.iter().map(|&o| frect_overlap_area(clamped, o)).sum();
+        if best.is_none_or(|(_, bc)| cost < bc) {
+            best = Some((clamped, cost));
+        }
+    }
+    let chosen = best.map(|(b, _)| b).unwrap_or_else(|| at(sides[0]));
+    Some(BubbleLayout { box_rect: chosen, lines })
+}
+
+pub unsafe fn layout_instruction_bubbles(
+    g: *mut GpGraphics,
+    annotations: &[Annotation],
+    crop: (f32, f32, f32, f32),
+) -> Vec<(usize, BubbleLayout)> {
+    let mut instructions = Vec::new();
+    for (idx, ann) in annotations.iter().enumerate() {
+        let Annotation::Instruction { num, pos, tail, color, comment } = ann else { continue };
+        let inside = pos.0 >= crop.0
+            && pos.0 <= crop.0 + crop.2
+            && pos.1 >= crop.1
+            && pos.1 <= crop.1 + crop.3;
+        if inside {
+            instructions.push((idx, *num, *pos, *tail, *color, comment.as_str()));
+        }
+    }
+    if instructions.is_empty() {
+        return Vec::new();
+    }
+    let (fam, font) = create_geist_font(BUBBLE_FONT_PX, true);
+    let fmt = create_typographic_format();
+    let badges: Vec<(f32, f32, f32, f32)> = instructions
+        .iter()
+        .map(|&(_, num, pos, _, _, _)| instruction_badge_rect(pos, num))
+        .collect();
+    let mut placed_boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut out = Vec::with_capacity(instructions.len());
+    for (i, &(idx, num, pos, tail, _, comment)) in instructions.iter().enumerate() {
+        let mut obstacles = Vec::with_capacity(badges.len() + placed_boxes.len());
+        for (j, &b) in badges.iter().enumerate() {
+            if j != i {
+                obstacles.push(b);
+            }
+        }
+        obstacles.extend_from_slice(&placed_boxes);
+        let layout = place_bubble(num, pos, tail, comment, crop, &obstacles, |s| {
+            if !g.is_null() && !font.is_null() && !fmt.is_null() {
+                measure_line_width(g, s, font, fmt)
+            } else {
+                (s.chars().count() as f32) * (BUBBLE_FONT_PX * 0.58)
+            }
+        });
+        if let Some(l) = layout {
+            placed_boxes.push(l.box_rect);
+            out.push((idx, l));
+        }
+    }
+    if !fmt.is_null() {
+        GdipDeleteStringFormat(fmt);
+    }
+    if !font.is_null() {
+        GdipDeleteFont(font);
+    }
+    if !fam.is_null() {
+        GdipDeleteFontFamily(fam);
+    }
+    out
+}
+
+unsafe fn draw_instruction_pointer(g: *mut GpGraphics, from: (f32, f32), to: (f32, f32), color: u32) {
+    let Some(ah) = instruction_tail_geometry(from, to) else { return };
+    let tri = [ah.tip, ah.left, ah.right];
+    let mut wpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0xFF_FFFFFF, ah.width + 2.6, UnitPixel, &mut wpen) == 0 && !wpen.is_null() {
+        GdipSetPenStartCap(wpen, LineCapRound);
+        GdipSetPenEndCap(wpen, LineCapRound);
+        GdipSetPenLineJoin(wpen, LineJoinRound);
+        GdipDrawLine(g, wpen, from.0, from.1, ah.shaft_end.x, ah.shaft_end.y);
+        GdipDeletePen(wpen);
+    }
+    let mut hpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0xFF_FFFFFF, 2.6, UnitPixel, &mut hpen) == 0 && !hpen.is_null() {
+        GdipSetPenLineJoin(hpen, LineJoinRound);
+        GdipDrawPolygon(g, hpen, tri.as_ptr(), 3);
+        GdipDeletePen(hpen);
+    }
+    let mut cpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(color, ah.width, UnitPixel, &mut cpen) == 0 && !cpen.is_null() {
+        GdipSetPenStartCap(cpen, LineCapRound);
+        GdipSetPenEndCap(cpen, LineCapRound);
+        GdipSetPenLineJoin(cpen, LineJoinRound);
+        GdipDrawLine(g, cpen, from.0, from.1, ah.shaft_end.x, ah.shaft_end.y);
+        GdipDeletePen(cpen);
+    }
+    let mut fbr: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut fbr) == 0 && !fbr.is_null() {
+        GdipFillPolygon(g, fbr, tri.as_ptr(), 3, 0);
+        GdipDeleteBrush(fbr);
+    }
+}
+
+pub unsafe fn draw_instruction_badge(
+    g: *mut GpGraphics,
+    pos: (f32, f32),
+    num: u32,
+    color: u32,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+) {
+    let (w, h, outline) = instruction_badge_metrics(num);
+    let r = h * 0.5;
+    let x = pos.0 - w * 0.5;
+    let y = pos.1 - h * 0.5;
+    let ox = x - outline;
+    let oy = y - outline;
+    let ow = w + outline * 2.0;
+    let oh = h + outline * 2.0;
+    let or = r + outline;
+    fill_round(g, ox - 1.5, oy + 3.5, ow + 3.0, oh + 0.5, or + 1.5, 0x0E_000000);
+    fill_round(g, ox - 0.5, oy + 2.0, ow + 1.0, oh, or + 0.5, 0x16_000000);
+    fill_round(g, ox, oy + 1.0, ow, oh, or, 0x1E_000000);
+    fill_round(g, ox, oy, ow, oh, or, 0xFF_FFFFFF);
+    fill_round(g, x, y, w, h, r, color);
+    if !font.is_null() && !fmt.is_null() {
+        let label = num.to_string();
+        let wl: Vec<u16> = label.encode_utf16().collect();
+        let rc = RectF::new(x, y + 0.5, w, h);
+        let mut tbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(contrast_text_color(color), &mut tbr) == 0 && !tbr.is_null() {
+            GdipDrawString(g, wl.as_ptr(), wl.len() as i32, font, &rc, fmt, tbr);
+            GdipDeleteBrush(tbr);
+        }
+    }
+}
+
+unsafe fn draw_instruction_bubble(
+    g: *mut GpGraphics,
+    layout: &BubbleLayout,
+    color: u32,
+    ox: f32,
+    oy: f32,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+) {
+    let (bx, by, bw, bh) = layout.box_rect;
+    let x = bx + ox;
+    let y = by + oy;
+    fill_round(g, x - 1.5, y + 4.0, bw + 3.0, bh + 0.5, BUBBLE_RADIUS + 1.5, 0x0E_000000);
+    fill_round(g, x - 0.5, y + 2.5, bw + 1.0, bh, BUBBLE_RADIUS + 0.5, 0x16_000000);
+    fill_round(g, x, y + 1.0, bw, bh, BUBBLE_RADIUS, 0x1E_000000);
+    fill_round(g, x, y, bw, bh, BUBBLE_RADIUS, 0xFF_FFFFFF);
+    let lw = 1.5f32;
+    stroke_round(
+        g,
+        RectF::new(x + lw * 0.5, y + lw * 0.5, (bw - lw).max(1.0), (bh - lw).max(1.0)),
+        (BUBBLE_RADIUS - lw * 0.5).max(0.0),
+        color,
+        lw,
+    );
+    if !font.is_null() && !fmt.is_null() {
+        let mut tbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(0xFF_16181D, &mut tbr) == 0 && !tbr.is_null() {
+            for (i, line) in layout.lines.iter().enumerate() {
+                let wl: Vec<u16> = line.encode_utf16().collect();
+                let ry = y + BUBBLE_PAD_Y + (i as f32) * BUBBLE_LINE_H;
+                let rc = RectF::new(x + BUBBLE_PAD_X, ry, bw - BUBBLE_PAD_X, BUBBLE_LINE_H);
+                GdipDrawString(g, wl.as_ptr(), wl.len() as i32, font, &rc, fmt, tbr);
+            }
+            GdipDeleteBrush(tbr);
+        }
+    }
+}
+
+unsafe fn draw_blur_annotation(
+    g: *mut GpGraphics,
+    rect: (i32, i32, i32, i32),
+    color: u32,
+    mode: BlurMode,
+    ctx: &RenderContext<'_>,
+    exclude: &[(i32, i32, i32, i32)],
+) {
+    let w = rect.2 - rect.0;
+    let h = rect.3 - rect.1;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let dx = rect.0 + ctx.ox.round() as i32;
+    let dy = rect.1 + ctx.oy.round() as i32;
+    if mode == BlurMode::Solid {
+        let mut br: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(color | 0xFF00_0000, &mut br) == 0 && !br.is_null() {
+            GdipFillRectangle(g, br, dx as f32, dy as f32, w as f32, h as f32);
+            GdipDeleteBrush(br);
+        }
+        return;
+    }
+    let mut state = 0u32;
+    let _ = GdipSaveGraphics(g, &mut state);
+    let _ = GdipSetClipRectI(g, dx, dy, w, h, CombineModeIntersect);
+    if let Some(src) = ctx.src.filter(|s| !s.pixels.is_empty() && s.width > 0 && s.height > 0) {
+        let cell = mosaic_cell_size(w as f32, h as f32);
+        let mut grid = compute_mosaic(src, rect, cell, exclude);
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(
+            grid.cols,
+            grid.rows,
+            grid.cols * 4,
+            PixelFormat32bppARGB,
+            grid.bgra.as_mut_ptr(),
+            &mut bmp,
+        ) == 0
+            && !bmp.is_null()
+        {
+            let _ = GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor);
+            let _ = GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+            let _ = GdipDrawImageRectRectI(
+                g,
+                bmp,
+                dx,
+                dy,
+                grid.cols * grid.cell,
+                grid.rows * grid.cell,
+                0,
+                0,
+                grid.cols,
+                grid.rows,
+                UnitPixel,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+            );
+            GdipDisposeImage(bmp);
+        }
+    } else {
+        let mut br: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(0xFF_808080, &mut br) == 0 && !br.is_null() {
+            GdipFillRectangle(g, br, dx as f32, dy as f32, w as f32, h as f32);
+            GdipDeleteBrush(br);
+        }
+    }
+    let _ = GdipRestoreGraphics(g, state);
 }
 
 pub struct DesktopCapture {
@@ -707,7 +1462,28 @@ impl DesktopCapture {
                     if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
                         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                         GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
-                        render_annotations(g, annotations, -(x0 as f32), -(y0 as f32));
+                        let src = if self.pixels.is_empty() {
+                            None
+                        } else {
+                            Some(PixelSource {
+                                pixels: &self.pixels,
+                                width: self.width,
+                                height: self.height,
+                            })
+                        };
+                        render_annotations_with_context(
+                            g,
+                            annotations,
+                            &RenderContext {
+                                ox: -(x0 as f32),
+                                oy: -(y0 as f32),
+                                src,
+                                crop: Some((x0 as f32, y0 as f32, w as f32, h as f32)),
+                                hide_instruction_idx: None,
+                                hide_text_idx: None,
+                                draw_instruction_bubbles: true,
+                            },
+                        );
                         GdipDeleteGraphics(g);
                     }
                     GdipDisposeImage(bmp);
@@ -723,7 +1499,42 @@ impl DesktopCapture {
 }
 
 pub unsafe fn render_annotations(g: *mut GpGraphics, annotations: &[Annotation], ox: f32, oy: f32) {
-    for ann in annotations {
+    render_annotations_with_context(
+        g,
+        annotations,
+        &RenderContext { ox, oy, ..Default::default() },
+    );
+}
+
+pub unsafe fn render_annotations_with_context(
+    g: *mut GpGraphics,
+    annotations: &[Annotation],
+    ctx: &RenderContext<'_>,
+) {
+    let ox = ctx.ox;
+    let oy = ctx.oy;
+    let blur_rects: Vec<(usize, (i32, i32, i32, i32))> = annotations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| match a {
+            Annotation::Blur { start, end, .. } => Some((i, outward_int_rect(*start, *end))),
+            _ => None,
+        })
+        .collect();
+    let has_instructions = annotations.iter().any(|a| matches!(a, Annotation::Instruction { .. }));
+    let (badge_fam, badge_font, badge_fmt) = if has_instructions {
+        let (fam, font) = create_geist_font(INSTRUCTION_BADGE_H * 0.50, true);
+        let fmt = create_typographic_format();
+        if !fmt.is_null() {
+            let _ = GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
+            let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+        }
+        (fam, font, fmt)
+    } else {
+        (ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+    };
+
+    for (idx, ann) in annotations.iter().enumerate() {
         match ann {
             Annotation::Pen { points, color, width } => {
                 if points.len() < 2 {
@@ -799,11 +1610,55 @@ pub unsafe fn render_annotations(g: *mut GpGraphics, annotations: &[Annotation],
                     }
                 }
             }
+            Annotation::Blur { start, end, color, mode } => {
+                let rect = outward_int_rect(*start, *end);
+                let exclude: Vec<(i32, i32, i32, i32)> = blur_rects
+                    .iter()
+                    .filter(|(bi, _)| *bi != idx)
+                    .map(|&(_, r)| r)
+                    .collect();
+                draw_blur_annotation(g, rect, *color, *mode, ctx, &exclude);
+            }
+            Annotation::Instruction { num, pos, tail, color, .. } => {
+                let p = (pos.0 + ox, pos.1 + oy);
+                if let Some(t) = tail {
+                    draw_instruction_pointer(g, p, (t.0 + ox, t.1 + oy), *color);
+                }
+                draw_instruction_badge(g, p, *num, *color, badge_font, badge_fmt);
+            }
             Annotation::Text { pos, text, color, size } => {
-                if text.is_empty() {
+                if ctx.hide_text_idx == Some(idx) || text.is_empty() {
                     continue;
                 }
                 draw_text_pill(g, (pos.0 + ox, pos.1 + oy), text, *color, *size, None);
+            }
+        }
+    }
+
+    if !badge_fmt.is_null() { GdipDeleteStringFormat(badge_fmt); }
+    if !badge_font.is_null() { GdipDeleteFont(badge_font); }
+    if !badge_fam.is_null() { GdipDeleteFontFamily(badge_fam); }
+
+    if ctx.draw_instruction_bubbles && has_instructions {
+        if let Some(crop) = ctx.crop {
+            let bubbles = layout_instruction_bubbles(g, annotations, crop);
+            if !bubbles.is_empty() {
+                let (bfam, bfont) = create_geist_font(BUBBLE_FONT_PX, true);
+                let bfmt = create_typographic_format();
+                if !bfmt.is_null() {
+                    let _ = GdipSetStringFormatLineAlign(bfmt, StringAlignmentCenter);
+                }
+                for (idx, layout) in bubbles {
+                    if ctx.hide_instruction_idx == Some(idx) {
+                        continue;
+                    }
+                    if let Some(Annotation::Instruction { color, .. }) = annotations.get(idx) {
+                        draw_instruction_bubble(g, &layout, *color, ox, oy, bfont, bfmt);
+                    }
+                }
+                if !bfmt.is_null() { GdipDeleteStringFormat(bfmt); }
+                if !bfont.is_null() { GdipDeleteFont(bfont); }
+                if !bfam.is_null() { GdipDeleteFontFamily(bfam); }
             }
         }
     }
@@ -904,5 +1759,111 @@ pub fn encode_bgra_to_png_hglobal(bgra: &[u8], width: i32, height: i32) -> Resul
             return Err("GetHGlobalFromStream failed".into());
         }
         Ok(hglobal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_ignores_interior_and_excluded_pixels() {
+        let w = 40i32;
+        let h = 40i32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                // Bright red sentinel inside [10,20) x [10,20), pure blue outside
+                let inside = (10..20).contains(&x) && (10..20).contains(&y);
+                let ex = (20..30).contains(&x) && (10..20).contains(&y);
+                if inside {
+                    pixels[off] = 0;
+                    pixels[off + 1] = 0;
+                    pixels[off + 2] = 255;
+                } else if ex {
+                    pixels[off] = 0;
+                    pixels[off + 1] = 255;
+                    pixels[off + 2] = 0;
+                } else {
+                    pixels[off] = 200;
+                    pixels[off + 1] = 100;
+                    pixels[off + 2] = 40;
+                }
+                pixels[off + 3] = 255;
+            }
+        }
+        let src = PixelSource { pixels: &pixels, width: w, height: h };
+        let grid = compute_mosaic(src, (10, 10, 20, 20), 5, &[(20, 10, 30, 20)]);
+        assert_eq!((grid.cols, grid.rows), (2, 2));
+        for px in grid.bgra.as_chunks::<4>().0 {
+            assert!(px[0] > 150, "blue channel should reflect outer ring, got {}", px[0]);
+            assert!(px[2] < 90, "red interior must never leak, got {}", px[2]);
+            assert!(px[1] < 150, "green excluded box must never leak, got {}", px[1]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    fn instruction_helpers_number_contrast_and_wrap() {
+        assert_eq!(contrast_text_color(0xFFFF_3B30), 0xFF_FFFFFF);
+        assert_eq!(contrast_text_color(0xFFFF_CC00), 0xFF_000000);
+        assert_eq!(contrast_text_color(0xFFFF_FFFF), 0xFF_000000);
+        assert_eq!(contrast_text_color(0xFF1C_1C1E), 0xFF_FFFFFF);
+
+        let anns = vec![
+            Annotation::Instruction {
+                num: 2,
+                pos: (10.0, 10.0),
+                tail: None,
+                color: 0xFFFF_3B30,
+                comment: String::new(),
+            },
+            Annotation::Instruction {
+                num: 5,
+                pos: (20.0, 20.0),
+                tail: None,
+                color: 0xFFFF_3B30,
+                comment: String::new(),
+            },
+        ];
+        assert_eq!(next_instruction_num(&[]), 1);
+        assert_eq!(next_instruction_num(&anns), 6);
+
+        let lines = wrap_text_lines("hello world superlongword", 80.0, |s| s.len() as f32 * 8.0);
+        assert_eq!(lines, vec!["hello", "world", "superlongw", "ord"]);
+    }
+
+    #[test]
+    fn bubble_avoids_pointer_side_and_other_badge() {
+        let left_layout = place_bubble(
+            1,
+            (200.0, 100.0),
+            Some((320.0, 100.0)),
+            "Check this",
+            (0.0, 0.0, 400.0, 300.0),
+            &[],
+            |s| s.len() as f32 * 7.0,
+        )
+        .expect("non-empty comment produces bubble");
+        assert!(
+            left_layout.box_rect.0 + left_layout.box_rect.2 < 200.0 - 15.0,
+            "pointer points right so bubble prefers left side when it fits"
+        );
+
+        let below_layout = place_bubble(
+            1,
+            (100.0, 100.0),
+            Some((220.0, 100.0)),
+            "Check this",
+            (0.0, 0.0, 400.0, 300.0),
+            &[],
+            |s| s.len() as f32 * 7.0,
+        )
+        .expect("non-empty comment produces bubble");
+        assert!(
+            below_layout.box_rect.1 >= 115.0 && below_layout.box_rect.0 >= 4.0,
+            "falls back below inside crop instead of overflowing left or covering pointer"
+        );
     }
 }

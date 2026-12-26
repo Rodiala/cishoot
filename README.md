@@ -32,15 +32,12 @@
   <img src="docs/images/preferences.png" width="540" alt="Cishot Preferences window">
 </p>
 
-<p align="center">
-  <img src="docs/images/preferences-tooltip.png" width="540" alt="Prioritize screenshot administrator mode tooltip">
-</p>
-
 ## Features
 
 - **Continue where your screenshot folder left off:** Detects the active `<prefix>_<number>` pattern among image files in your save folder (for example, `Screenshot_1155.png` continues to `Screenshot_1156.png`; `ss_1.png` continues to `ss_2.png`, `ss_3.png`), preserving zero-padding when used and falling back to `Screenshot.png` in an empty folder.
 - **Multi-monitor capture:** Native physical pixels (`Per-Monitor DPI Aware v2`) across all displays.
-- **Annotation toolbar:** Pen, Line, Arrow, Rectangle, Marker, Text, color palette, Undo, and per-tool size control (`- N +`).
+- **Annotation toolbar:** Pen, Blur (irreversible outer-ring mosaic or solid fill), Instruction (numbered badges with optional pointer arrows and comment bubbles), Line, Arrow, Rectangle, Marker, Text, color palette, Undo, and per-tool size control (`- N +`).
+- **Multi-screenshot sets (Strip):** Click **Add to set** (`+`) to collect shots `A`–`Z` in a floating Obsidian Dark strip, then **Copy all** or **Save** as an **Album** (`CF_HDROP` file list for Telegram/Discord/WhatsApp) or joined into **One image** with DPI-normalized `Screenshot A`, `B`, ... layout.
 - **Movable outlined text:** Background-free Geist text with contrast outline; press `Enter` to commit, then drag to reposition.
 - **Reliable clipboard:** Encodes `CF_DIB` and `PNG` before opening the clipboard, retries on contention, and checks `GetClipboardSequenceNumber()`.
 - **Direct save:** `Ctrl+S` writes immediately to `Pictures\Cishot` (or a custom folder) in lossless `PNG`, `BMP`, or quality-100 `JPEG`.
@@ -61,7 +58,7 @@
 
 ## Install
 
-Download `Cishot-Setup-0.2.2.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.3.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 

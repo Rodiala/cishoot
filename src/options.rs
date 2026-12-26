@@ -1,19 +1,27 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::capture::{
     create_geist_font, create_typographic_format, fill_round, lerp_color, stroke_round,
 };
 use crate::config::{default_save_dir, format_hotkey, next_screenshot_name, Config, SaveFormat};
+use crate::updater::{
+    download_installer, fetch_latest_release, is_newer_version, ReleaseInfo, CURRENT_VERSION,
+};
 use crate::win32::*;
 
 const OPTIONS_CLASS: &str = "Cishot.Options";
 const TIMER_ANIM: usize = 2;
 
 const CLIENT_W: i32 = 540;
-const CLIENT_H: i32 = 618;
+const BASE_CLIENT_H: i32 = 754;
 const SUPERSAMPLE: f32 = 2.0;
+const MAX_NOTE_LINES: usize = 5;
+const NOTE_LINE_H: f32 = 16.0;
 
 // Cishot Obsidian Dark palette
 const COL_BG: u32 = 0xFF_0B0B0F;
@@ -48,6 +56,7 @@ enum HitId {
     ToggleCursor,
     ToggleAutostart,
     TogglePrioritize,
+    ToggleAutoCloseShotSet,
     InfoPrioritize,
     ToggleHotkey,
     HotkeyBox,
@@ -56,9 +65,45 @@ enum HitId {
     FmtPng,
     FmtJpg,
     FmtBmp,
+    BtnUpdate,
     BtnCancel,
     BtnSave,
 }
+
+#[derive(Clone)]
+enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        received: u64,
+        total: u64,
+    },
+    Installing,
+    Error(String),
+}
+
+enum UpdateEvent {
+    CheckOk { gen: u64, release: Option<ReleaseInfo> },
+    CheckErr { gen: u64, msg: String },
+    Progress { gen: u64, received: u64, total: u64 },
+    Downloaded { gen: u64, path: PathBuf },
+    DownloadErr { gen: u64, msg: String },
+}
+
+pub type InstallUpdateFn = fn(&Path) -> Result<(), String>;
+
+pub struct OptionsCallbacks {
+    pub on_apply: fn(Config, bool),
+    pub on_recording_changed: fn(bool),
+    pub on_install_update: InstallUpdateFn,
+    pub on_close: fn(),
+}
+
+static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
+static UPDATE_QUEUE: Mutex<Vec<UpdateEvent>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy)]
 struct RectFBox {
@@ -90,36 +135,71 @@ const HEADER_DIV_Y: f32 = 68.0;
 const BEHAVIOR_LABEL_Y: f32 = 82.0;
 const GENERAL_Y: f32 = 102.0;
 const ROW_H: f32 = 38.0;
-const GENERAL_ROWS: usize = 5;
-const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 190
+const GENERAL_ROWS: usize = 6;
+const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 228
 const TOGGLE_W: f32 = 38.0;
 const TOGGLE_H: f32 = 20.0;
 const TOGGLE_X: f32 = INNER_R - TOGGLE_W; // 462
 const INFO_ICON_D: f32 = 16.0;
 const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 261.0, 24.0, 24.0);
 
-const HOTKEY_LABEL_Y: f32 = 308.0;
-const HOTKEY_Y: f32 = 328.0;
+const HOTKEY_LABEL_Y: f32 = 346.0;
+const HOTKEY_Y: f32 = 366.0;
 const HOTKEY_H: f32 = 54.0;
-const HK_BOX: RectFBox = RectFBox::new(328.0, 338.0, 172.0, 34.0);
+const HK_BOX: RectFBox = RectFBox::new(328.0, 376.0, 172.0, 34.0);
 
-const OUTPUT_LABEL_Y: f32 = 398.0;
-const OUTPUT_Y: f32 = 418.0;
-const OUTPUT_ROW1_H: f32 = 68.0;
+const OUTPUT_LABEL_Y: f32 = 436.0;
+const OUTPUT_Y: f32 = 456.0;
+const OUTPUT_ROW1_H: f32 = 84.0;
 const OUTPUT_ROW2_H: f32 = 50.0;
-const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 118
-const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 432.0, 308.0, 32.0);
-const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 432.0, 60.0, 32.0);
-const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 432.0, 76.0, 32.0);
+const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 134
+const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 470.0, 308.0, 32.0);
+const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 470.0, 60.0, 32.0);
+const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 470.0, 76.0, 32.0);
 
-const FMT_TRACK: RectFBox = RectFBox::new(316.0, 495.0, 184.0, 32.0);
-const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 498.0, 58.0, 26.0);
-const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 498.0, 58.0, 26.0);
-const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 498.0, 58.0, 26.0);
+const FMT_TRACK: RectFBox = RectFBox::new(316.0, 549.0, 184.0, 32.0);
+const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 552.0, 58.0, 26.0);
+const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 552.0, 58.0, 26.0);
+const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 552.0, 58.0, 26.0);
 
-const FOOTER_DIV_Y: f32 = 552.0;
-const BTN_CANCEL: RectFBox = RectFBox::new(324.0, 564.0, 82.0, 34.0);
-const BTN_SAVE: RectFBox = RectFBox::new(416.0, 564.0, 100.0, 34.0);
+const UPDATES_LABEL_Y: f32 = 604.0;
+const UPDATES_Y: f32 = 624.0;
+const UPDATES_ROW_H: f32 = 52.0;
+const BTN_UPDATE: RectFBox = RectFBox::new(374.0, 635.0, 126.0, 30.0);
+
+const FOOTER_DIV_BASE_Y: f32 = 692.0;
+const BTN_CANCEL_BASE: RectFBox = RectFBox::new(324.0, 704.0, 82.0, 34.0);
+const BTN_SAVE_BASE: RectFBox = RectFBox::new(416.0, 704.0, 100.0, 34.0);
+
+fn whats_new_extra_h(line_count: usize) -> f32 {
+    if line_count == 0 {
+        0.0
+    } else {
+        // 1px divider gap + 22px heading + lines + 10px bottom padding
+        32.0 + (line_count as f32) * NOTE_LINE_H
+    }
+}
+
+fn btn_cancel_rect(extra_h: f32) -> RectFBox {
+    RectFBox::new(BTN_CANCEL_BASE.x, BTN_CANCEL_BASE.y + extra_h, BTN_CANCEL_BASE.w, BTN_CANCEL_BASE.h)
+}
+
+fn btn_save_rect(extra_h: f32) -> RectFBox {
+    RectFBox::new(BTN_SAVE_BASE.x, BTN_SAVE_BASE.y + extra_h, BTN_SAVE_BASE.w, BTN_SAVE_BASE.h)
+}
+
+fn format_bytes_mb(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{:.1} MB", mb)
+    } else {
+        let kb = (bytes as f64) / 1024.0;
+        format!("{:.0} KB", kb.max(1.0))
+    }
+}
 
 struct OptFonts {
     reg_fam: *mut GpFontFamily,
@@ -227,16 +307,21 @@ struct OptionsState {
     cfg: Config,
     autostart: bool,
 
-    toggle_anim: [f32; 6],
+    toggle_anim: [f32; 7],
     animating: bool,
 
     hover: Option<HitId>,
+    tracking_leave: bool,
     info_rect: RectFBox,
     info_pinned: bool,
     recording_hotkey: bool,
+    update: UpdateStatus,
+    update_note_lines: Vec<String>,
+    extra_h: f32,
 
     on_apply: fn(Config, bool),
     on_recording_changed: fn(bool),
+    on_install_update: fn(&Path) -> Result<(), String>,
     on_close: fn(),
 }
 
@@ -259,13 +344,14 @@ fn set_recording(st: &mut OptionsState, recording: bool) -> Option<fn(bool)> {
     Some(st.on_recording_changed)
 }
 
-fn toggle_targets(st: &OptionsState) -> [f32; 6] {
+fn toggle_targets(st: &OptionsState) -> [f32; 7] {
     [
         if st.cfg.show_notifications { 1.0 } else { 0.0 },
         if st.cfg.keep_selection { 1.0 } else { 0.0 },
         if st.cfg.capture_cursor { 1.0 } else { 0.0 },
         if st.autostart { 1.0 } else { 0.0 },
         if st.cfg.prioritize_screenshot { 1.0 } else { 0.0 },
+        if st.cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if st.cfg.hotkey_enabled { 1.0 } else { 0.0 },
     ]
 }
@@ -288,12 +374,21 @@ fn hotkey_toggle_hit() -> RectFBox {
     RectFBox::new(CARD_X + 6.0, HOTKEY_Y + 6.0, 224.0, HOTKEY_H - 12.0)
 }
 
-fn hit_test(hotkey_enabled: bool, info_rect: RectFBox, px: f32, py: f32) -> Option<HitId> {
-    if BTN_SAVE.contains(px, py) {
+fn hit_test(
+    hotkey_enabled: bool,
+    info_rect: RectFBox,
+    extra_h: f32,
+    px: f32,
+    py: f32,
+) -> Option<HitId> {
+    if btn_save_rect(extra_h).contains(px, py) {
         return Some(HitId::BtnSave);
     }
-    if BTN_CANCEL.contains(px, py) {
+    if btn_cancel_rect(extra_h).contains(px, py) {
         return Some(HitId::BtnCancel);
+    }
+    if BTN_UPDATE.contains(px, py) {
+        return Some(HitId::BtnUpdate);
     }
     if BTN_BROWSE.contains(px, py) {
         return Some(HitId::BrowseDir);
@@ -318,6 +413,9 @@ fn hit_test(hotkey_enabled: bool, info_rect: RectFBox, px: f32, py: f32) -> Opti
     }
     if row_hit_rect(4).contains(px, py) {
         return Some(HitId::TogglePrioritize);
+    }
+    if row_hit_rect(5).contains(px, py) {
+        return Some(HitId::ToggleAutoCloseShotSet);
     }
     if hotkey_toggle_hit().contains(px, py) {
         return Some(HitId::ToggleHotkey);
@@ -392,9 +490,7 @@ pub fn show_options_dialog(
     owner_hwnd: HWND,
     current_cfg: Config,
     autostart: bool,
-    on_apply: fn(Config, bool),
-    on_recording_changed: fn(bool),
-    on_close: fn(),
+    callbacks: OptionsCallbacks,
 ) {
     unsafe {
         let existing = OPT_HWND.with(|h| *h.borrow());
@@ -404,12 +500,17 @@ pub fn show_options_dialog(
             return;
         }
 
+        UPDATE_GEN.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut q) = UPDATE_QUEUE.lock() {
+            q.clear();
+        }
+
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let ex_style = WS_EX_DLGMODALFRAME;
         let sys_dpi = GetDpiForSystem().max(96);
         let init_scale = (sys_dpi as f32) / 96.0;
         let mut phys_w = ((CLIENT_W as f32) * init_scale).round() as i32;
-        let mut phys_h = ((CLIENT_H as f32) * init_scale).round() as i32;
+        let mut phys_h = ((BASE_CLIENT_H as f32) * init_scale).round() as i32;
         let mut wr = RECT::new(0, 0, phys_w, phys_h);
         if AdjustWindowRectExForDpi(&mut wr, style, 0, ex_style, sys_dpi) == 0 {
             AdjustWindowRectEx(&mut wr, style, 0, ex_style);
@@ -439,7 +540,7 @@ pub fn show_options_dialog(
             ptr::null_mut(),
         );
         if hwnd == 0 {
-            on_close();
+            (callbacks.on_close)();
             return;
         }
 
@@ -465,7 +566,7 @@ pub fn show_options_dialog(
         let scale = (win_dpi as f32) / 96.0;
         if win_dpi != sys_dpi {
             phys_w = ((CLIENT_W as f32) * scale).round() as i32;
-            phys_h = ((CLIENT_H as f32) * scale).round() as i32;
+            phys_h = ((BASE_CLIENT_H as f32) * scale).round() as i32;
             let mut wr2 = RECT::new(0, 0, phys_w, phys_h);
             if AdjustWindowRectExForDpi(&mut wr2, style, 0, ex_style, win_dpi) == 0 {
                 AdjustWindowRectEx(&mut wr2, style, 0, ex_style);
@@ -502,6 +603,7 @@ pub fn show_options_dialog(
             if cfg_init.capture_cursor { 1.0 } else { 0.0 },
             if autostart { 1.0 } else { 0.0 },
             if cfg_init.prioritize_screenshot { 1.0 } else { 0.0 },
+            if cfg_init.auto_close_shot_set { 1.0 } else { 0.0 },
             if cfg_init.hotkey_enabled { 1.0 } else { 0.0 },
         ];
 
@@ -524,12 +626,17 @@ pub fn show_options_dialog(
                 toggle_anim: init_toggles,
                 animating: false,
                 hover: None,
+                tracking_leave: false,
                 info_rect: INFO_ICON_FALLBACK,
                 info_pinned: false,
                 recording_hotkey: false,
-                on_apply,
-                on_recording_changed,
-                on_close,
+                update: UpdateStatus::Idle,
+                update_note_lines: Vec::new(),
+                extra_h: 0.0,
+                on_apply: callbacks.on_apply,
+                on_recording_changed: callbacks.on_recording_changed,
+                on_install_update: callbacks.on_install_update,
+                on_close: callbacks.on_close,
             });
         });
         RECORDING_HOTKEY.with(|f| f.set(false));
@@ -847,12 +954,156 @@ unsafe fn draw_info_tooltip(
     }
 }
 
+unsafe fn fit_single_line(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    text: &str,
+    max_w: f32,
+) -> String {
+    if measure_w(g, font, fmt, text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut len = chars.len();
+    while len > 4 {
+        len -= 1;
+        let cand: String = chars[..len].iter().collect::<String>() + "...";
+        if measure_w(g, font, fmt, &cand) <= max_w {
+            return cand;
+        }
+    }
+    "...".to_string()
+}
+
+unsafe fn wrap_note_lines(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    notes: &[String],
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    'outer: for item in notes {
+        let mut current = String::new();
+        for word in item.split_whitespace() {
+            let cand = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{} {}", current, word)
+            };
+            if measure_w(g, font, fmt, &cand) <= max_w || current.is_empty() {
+                current = cand;
+            } else {
+                out.push(current);
+                if out.len() >= max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+                current = format!("  {}", word);
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    if truncated && !out.is_empty() {
+        let last = out.pop().unwrap_or_default();
+        out.push(fit_single_line(g, font, fmt, &format!("{}...", last.trim_end()), max_w));
+    }
+    out
+}
+
+unsafe fn measure_note_lines(fonts: &OptFonts, notes: &[String], scale: f32) -> Vec<String> {
+    let mut tmp_px = [0u8; 4];
+    let mut bmp: *mut GpBitmap = ptr::null_mut();
+    if GdipCreateBitmapFromScan0(1, 1, 4, PixelFormat32bppARGB, tmp_px.as_mut_ptr(), &mut bmp) != 0
+        || bmp.is_null()
+    {
+        return notes.iter().take(MAX_NOTE_LINES).cloned().collect();
+    }
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    let lines = if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+        let max_w = (INNER_W * scale).round() * SUPERSAMPLE;
+        let res = wrap_note_lines(g, fonts.meta, fonts.fmt_near, notes, max_w, MAX_NOTE_LINES);
+        GdipDeleteGraphics(g);
+        res
+    } else {
+        notes.iter().take(MAX_NOTE_LINES).cloned().collect()
+    };
+    GdipDisposeImage(bmp);
+    lines
+}
+
+unsafe fn resize_options_window(st: &mut OptionsState, new_extra_h: f32) {
+    if (st.extra_h - new_extra_h).abs() < 0.5 {
+        return;
+    }
+    st.extra_h = new_extra_h;
+    let phys_w = ((CLIENT_W as f32) * st.scale).round() as i32;
+    let phys_h = (((BASE_CLIENT_H as f32) + st.extra_h) * st.scale).round() as i32;
+    st.w = phys_w;
+    st.h = phys_h;
+    st.ss_w = (phys_w as f32 * SUPERSAMPLE).round() as i32;
+    st.ss_h = (phys_h as f32 * SUPERSAMPLE).round() as i32;
+    st.ss_buf = vec![0u8; (st.ss_w * st.ss_h * 4) as usize];
+
+    if st.bb_dc != 0 {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = phys_w;
+        bmi.bmiHeader.biHeight = -phys_h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let new_bmp = CreateDIBSection(st.bb_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if new_bmp != 0 {
+            let prev = SelectObject(st.bb_dc, new_bmp);
+            if prev != 0 && prev != st.bb_old {
+                DeleteObject(prev);
+            }
+            st.bb_bmp = new_bmp;
+        }
+    }
+
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let ex_style = WS_EX_DLGMODALFRAME;
+    let dpi = GetDpiForWindow(st.hwnd).max(96);
+    let mut wr = RECT::new(0, 0, phys_w, phys_h);
+    if AdjustWindowRectExForDpi(&mut wr, style, 0, ex_style, dpi) == 0 {
+        AdjustWindowRectEx(&mut wr, style, 0, ex_style);
+    }
+    let mut cur = RECT::default();
+    GetWindowRect(st.hwnd, &mut cur);
+    let sh = GetSystemMetrics(1);
+    let new_win_h = wr.height();
+    let new_y = cur.top.min((sh - new_win_h - 48).max(0));
+    SetWindowPos(
+        st.hwnd,
+        0,
+        cur.left,
+        new_y,
+        wr.width(),
+        new_win_h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
 struct OptionsView<'a> {
     cfg: &'a Config,
-    toggle_anim: &'a [f32; 6],
+    toggle_anim: &'a [f32; 7],
     hover: Option<HitId>,
     info_pinned: bool,
     recording_hotkey: bool,
+    update: &'a UpdateStatus,
+    note_lines: &'a [String],
+    extra_h: f32,
     scale: f32,
 }
 
@@ -863,7 +1114,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
     let sr = |v: f32| (v * rs).max(2.0);
     let box_rc = |b: RectFBox| RectF::new(sx(b.x), sx(b.y), sx(b.w), sx(b.h));
     let full_w = sx(CLIENT_W as f32);
-    let full_h = sx(CLIENT_H as f32);
+    let full_h = sx((BASE_CLIENT_H as f32) + view.extra_h);
 
     GdipSetSmoothingMode(g, SmoothingModeHighQuality);
     GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
@@ -888,8 +1139,9 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         RectF::new(sx(68.0), sx(40.0), sx(240.0), sx(16.0)),
         COL_INK_MUTED,
     );
-    let ver = "v0.2.2";
-    let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, ver) + 2.0;
+    let ver = format!("v{}", CURRENT_VERSION);
+    let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, &ver) + 2.0;
+    let ver = ver.as_str();
     draw_text_cached(
         g,
         fonts.meta,
@@ -917,6 +1169,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         ("Include mouse cursor", HitId::ToggleCursor),
         ("Launch on Windows startup", HitId::ToggleAutostart),
         ("Prioritize screenshot", HitId::TogglePrioritize),
+        ("Auto-close shot set after copy or save", HitId::ToggleAutoCloseShotSet),
     ];
     let mut info_rect_log = INFO_ICON_FALLBACK;
     let mut info_top_px = 0.0f32;
@@ -966,7 +1219,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
 
     let hk_tog_hover = view.hover == Some(HitId::ToggleHotkey);
     let hk_tr = hotkey_toggle_rect();
-    draw_toggle(g, sx(hk_tr.x), sx(hk_tr.y), sx(hk_tr.w), sx(hk_tr.h), view.toggle_anim[5], hk_tog_hover);
+    draw_toggle(g, sx(hk_tr.x), sx(hk_tr.y), sx(hk_tr.w), sx(hk_tr.h), view.toggle_anim[6], hk_tog_hover);
     draw_text_cached(
         g,
         fonts.body,
@@ -1073,7 +1326,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         fonts.meta,
         fonts.fmt_near,
         prefix,
-        RectF::new(sx(INNER_L + 2.0), sx(468.0), prefix_w + 4.0, sx(16.0)),
+        RectF::new(sx(INNER_L + 2.0), sx(506.0), prefix_w + 4.0, sx(15.0)),
         COL_INK_MUTED,
     );
     draw_text_cached(
@@ -1081,8 +1334,16 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         fonts.meta,
         fonts.fmt_near,
         &next_name,
-        RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(468.0), sx(INNER_W) - prefix_w, sx(16.0)),
+        RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(506.0), sx(INNER_W) - prefix_w, sx(15.0)),
         COL_INK_SECONDARY,
+    );
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        "Continues where your screenshot folder left off.",
+        RectF::new(sx(INNER_L + 2.0), sx(521.0), sx(INNER_W), sx(15.0)),
+        COL_INK_MUTED,
     );
 
     fill_rect(g, sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
@@ -1135,9 +1396,230 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         );
     }
 
-    fill_rect(g, sx(CARD_X), sx(FOOTER_DIV_Y), sx(CARD_W), line_w, COL_HAIRLINE);
+    draw_text_cached(
+        g,
+        fonts.section,
+        fonts.fmt_near,
+        "Updates",
+        RectF::new(sx(CARD_X + 2.0), sx(UPDATES_LABEL_Y), sx(200.0), sx(16.0)),
+        COL_INK_SECONDARY,
+    );
+    let updates_h = UPDATES_ROW_H + view.extra_h;
+    draw_panel(g, sx(CARD_X), sx(UPDATES_Y), sx(CARD_W), sx(updates_h), sr(10.0), line_w);
 
-    let hy = sx(571.0);
+    let status_max_w = sx(BTN_UPDATE.x - INNER_L - 12.0);
+    let (title_text, sub_text, title_color, btn_label, btn_primary, btn_enabled, progress_frac) =
+        match view.update {
+            UpdateStatus::Idle => (
+                format!("Current version v{}", CURRENT_VERSION),
+                None,
+                COL_INK_PRIMARY,
+                "Check updates",
+                false,
+                true,
+                None,
+            ),
+            UpdateStatus::Checking => (
+                "Checking GitHub releases...".to_string(),
+                None,
+                COL_INK_SECONDARY,
+                "Checking...",
+                false,
+                false,
+                None,
+            ),
+            UpdateStatus::UpToDate => (
+                format!("Up to date · v{}", CURRENT_VERSION),
+                None,
+                COL_INK_PRIMARY,
+                "Check again",
+                false,
+                true,
+                None,
+            ),
+            UpdateStatus::Available(rel) => {
+                let sz = format_bytes_mb(rel.size);
+                let sub = if sz.is_empty() {
+                    Some(format!("Ready to install from GitHub ({})", rel.tag))
+                } else {
+                    Some(format!("{} · auto-installs from GitHub", sz))
+                };
+                (
+                    format!("Update available · v{}", rel.version),
+                    sub,
+                    COL_INK_PRIMARY,
+                    "Update",
+                    true,
+                    true,
+                    None,
+                )
+            }
+            UpdateStatus::Downloading { release, received, total } => {
+                let denom = (*total).max(release.size);
+                let frac = if denom > 0 {
+                    (*received as f32 / denom as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pct = (frac * 100.0).round() as u32;
+                (
+                    format!("Downloading v{} · {}%", release.version, pct),
+                    None,
+                    COL_INK_PRIMARY,
+                    "Downloading",
+                    false,
+                    false,
+                    Some(frac),
+                )
+            }
+            UpdateStatus::Installing => (
+                "Starting installer...".to_string(),
+                Some("Cishot will restart automatically.".to_string()),
+                COL_INK_PRIMARY,
+                "Installing...",
+                false,
+                false,
+                Some(1.0),
+            ),
+            UpdateStatus::Error(msg) => (
+                "Update failed".to_string(),
+                Some(msg.clone()),
+                COL_INK_PRIMARY,
+                "Retry",
+                false,
+                true,
+                None,
+            ),
+        };
+
+    if let Some(frac) = progress_frac {
+        draw_text_cached(
+            g,
+            fonts.body,
+            fonts.fmt_near,
+            &title_text,
+            RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(20.0)),
+            title_color,
+        );
+        let bar_x = sx(INNER_L);
+        let bar_y = sx(UPDATES_Y + 34.0);
+        let bar_w = status_max_w;
+        let bar_h = sx(5.0);
+        fill_round(g, bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, COL_WELL_DEEP);
+        let fill_w = (bar_w * frac).max(if frac > 0.0 { bar_h } else { 0.0 });
+        if fill_w > 0.0 {
+            fill_round(g, bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, COL_ACCENT);
+        }
+    } else if let Some(sub) = sub_text {
+        draw_text_cached(
+            g,
+            fonts.body_bold,
+            fonts.fmt_near,
+            &title_text,
+            RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(19.0)),
+            title_color,
+        );
+        let fitted_sub = fit_single_line(g, fonts.meta, fonts.fmt_near, &sub, status_max_w);
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            &fitted_sub,
+            RectF::new(sx(INNER_L), sx(UPDATES_Y + 26.0), status_max_w, sx(18.0)),
+            COL_INK_MUTED,
+        );
+    } else {
+        draw_text_cached(
+            g,
+            fonts.body,
+            fonts.fmt_near,
+            &title_text,
+            RectF::new(sx(INNER_L), sx(UPDATES_Y), status_max_w, sx(UPDATES_ROW_H)),
+            title_color,
+        );
+    }
+
+    let upd_hover = btn_enabled && view.hover == Some(HitId::BtnUpdate);
+    let upd_rc = box_rc(BTN_UPDATE);
+    if btn_primary && btn_enabled {
+        fill_round(
+            g,
+            upd_rc.x,
+            upd_rc.y,
+            upd_rc.width,
+            upd_rc.height,
+            sr(7.0),
+            if upd_hover { COL_PRIMARY_BTN_HOVER } else { COL_PRIMARY_BTN },
+        );
+        draw_text_cached(g, fonts.body_bold, fonts.fmt_center, btn_label, upd_rc, COL_PRIMARY_BTN_INK);
+    } else {
+        fill_round(
+            g,
+            upd_rc.x,
+            upd_rc.y,
+            upd_rc.width,
+            upd_rc.height,
+            sr(7.0),
+            if !btn_enabled {
+                COL_WELL_DEEP
+            } else if upd_hover {
+                COL_SURFACE_HOVER
+            } else {
+                COL_SURFACE_2
+            },
+        );
+        stroke_round(
+            g,
+            upd_rc,
+            sr(7.0),
+            if !btn_enabled {
+                COL_HAIRLINE
+            } else if upd_hover {
+                COL_HAIRLINE_KEYCAP
+            } else {
+                COL_HAIRLINE_STRONG
+            },
+            line_w,
+        );
+        draw_text_cached(
+            g,
+            fonts.body,
+            fonts.fmt_center,
+            btn_label,
+            upd_rc,
+            if btn_enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
+        );
+    }
+
+    if !view.note_lines.is_empty() && view.extra_h > 0.0 {
+        let div_y = UPDATES_Y + UPDATES_ROW_H;
+        fill_rect(g, sx(INNER_L), sx(div_y), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+        draw_text_cached(
+            g,
+            fonts.body_bold,
+            fonts.fmt_near,
+            "What's new",
+            RectF::new(sx(INNER_L), sx(div_y + 5.0), sx(200.0), sx(17.0)),
+            COL_INK_PRIMARY,
+        );
+        let mut ny = div_y + 23.0;
+        for line in view.note_lines {
+            draw_text_cached(
+                g,
+                fonts.meta,
+                fonts.fmt_near,
+                line,
+                RectF::new(sx(INNER_L), sx(ny), sx(INNER_W), sx(NOTE_LINE_H)),
+                COL_INK_SECONDARY,
+            );
+            ny += NOTE_LINE_H;
+        }
+    }
+
+    let footer_div_y = FOOTER_DIV_BASE_Y + view.extra_h;
+    fill_rect(g, sx(CARD_X), sx(footer_div_y), sx(CARD_W), line_w, COL_HAIRLINE);
+
+    let hy = sx(711.0 + view.extra_h);
     let kh = sx(20.0);
     let esc_w = sx(32.0);
     let hint_style = KeycapStyle {
@@ -1156,13 +1638,13 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
     draw_text_cached(g, fonts.meta, fonts.fmt_near, "save", RectF::new(ent_x + ent_w + sx(6.0), hy, sx(44.0), kh), COL_INK_MUTED);
 
     let cancel_hover = view.hover == Some(HitId::BtnCancel);
-    let cancel_rc = box_rc(BTN_CANCEL);
+    let cancel_rc = box_rc(btn_cancel_rect(view.extra_h));
     fill_round(g, cancel_rc.x, cancel_rc.y, cancel_rc.width, cancel_rc.height, sr(7.0), if cancel_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
     stroke_round(g, cancel_rc, sr(7.0), if cancel_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
     draw_text_cached(g, fonts.body, fonts.fmt_center, "Cancel", cancel_rc, COL_INK_PRIMARY);
 
     let save_hover = view.hover == Some(HitId::BtnSave);
-    let save_rc = box_rc(BTN_SAVE);
+    let save_rc = box_rc(btn_save_rect(view.extra_h));
     fill_round(g, save_rc.x, save_rc.y, save_rc.width, save_rc.height, sr(7.0), if save_hover { COL_PRIMARY_BTN_HOVER } else { COL_PRIMARY_BTN });
     draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Save", save_rc, COL_PRIMARY_BTN_INK);
 
@@ -1198,6 +1680,9 @@ unsafe fn paint_options_into(st: &mut OptionsState, dst_g: *mut GpGraphics) {
                 hover: st.hover,
                 info_pinned: st.info_pinned,
                 recording_hotkey: st.recording_hotkey,
+                update: &st.update,
+                note_lines: &st.update_note_lines,
+                extra_h: st.extra_h,
                 scale: st.scale,
             },
         );
@@ -1234,17 +1719,27 @@ unsafe fn paint_options(st: &mut OptionsState, hdc: HDC) {
     BitBlt(hdc, 0, 0, st.w, st.h, st.bb_dc, 0, 0, SRCCOPY);
 }
 
-/// Renders the exact 2x-supersampled Options dialog surface to PNG for `--selftest`.
-pub(crate) fn render_options_preview(
+fn render_options_surface_to_png(
     path: &str,
     cfg: &Config,
     autostart: bool,
     info_open: bool,
     recording_hotkey: bool,
+    update: &UpdateStatus,
     scale: f32,
 ) -> Result<(), String> {
+    let note_lines = match update {
+        UpdateStatus::Available(rel) | UpdateStatus::Downloading { release: rel, .. } => unsafe {
+            let mut fonts = OptFonts::create(scale * SUPERSAMPLE);
+            let lines = measure_note_lines(&fonts, &rel.notes, scale);
+            fonts.destroy();
+            lines
+        },
+        _ => Vec::new(),
+    };
+    let extra_h = whats_new_extra_h(note_lines.len());
     let pw = ((CLIENT_W as f32) * scale).round() as i32;
-    let ph = ((CLIENT_H as f32) * scale).round() as i32;
+    let ph = (((BASE_CLIENT_H as f32) + extra_h) * scale).round() as i32;
     let ss_w = (pw as f32 * SUPERSAMPLE).round() as i32;
     let ss_h = (ph as f32 * SUPERSAMPLE).round() as i32;
     let mut ss_buf = vec![0u8; (ss_w * ss_h * 4) as usize];
@@ -1255,6 +1750,7 @@ pub(crate) fn render_options_preview(
         if cfg.capture_cursor { 1.0 } else { 0.0 },
         if autostart { 1.0 } else { 0.0 },
         if cfg.prioritize_screenshot { 1.0 } else { 0.0 },
+        if cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if cfg.hotkey_enabled { 1.0 } else { 0.0 },
     ];
     unsafe {
@@ -1276,6 +1772,9 @@ pub(crate) fn render_options_preview(
                     hover: None,
                     info_pinned: info_open,
                     recording_hotkey,
+                    update,
+                    note_lines: &note_lines,
+                    extra_h,
                     scale,
                 },
             );
@@ -1316,6 +1815,94 @@ pub(crate) fn render_options_preview(
         GdipDisposeImage(ss_bmp);
     }
     crate::capture::save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
+}
+
+/// Renders the exact 2x-supersampled Options dialog surface to PNG for `--selftest`.
+pub(crate) fn render_options_preview(
+    path: &str,
+    cfg: &Config,
+    autostart: bool,
+    info_open: bool,
+    recording_hotkey: bool,
+    scale: f32,
+) -> Result<(), String> {
+    render_options_surface_to_png(
+        path,
+        cfg,
+        autostart,
+        info_open,
+        recording_hotkey,
+        &UpdateStatus::Idle,
+        scale,
+    )
+}
+
+/// Renders the Options dialog with an expanded "What's new" update card for `--selftest`.
+pub(crate) fn render_options_update_preview(path: &str, cfg: &Config, scale: f32) -> Result<(), String> {
+    let sample = UpdateStatus::Available(ReleaseInfo {
+        tag: "v0.3.0".into(),
+        version: "0.3.0".into(),
+        notes: vec![
+            "• Multi-screenshot sets (A–Z) with Album & One image copy".into(),
+            "• Double-click existing text annotations to edit in place".into(),
+            "• One-click GitHub updates with legacy Cishoot cleanup".into(),
+        ],
+        asset_name: "Cishot-Setup-0.3.0.exe".into(),
+        download_url: "https://github.com/Rodiala/cishoot/releases/download/v0.3.0/Cishot-Setup-0.3.0.exe".into(),
+        size: 2_380_000,
+    });
+    render_options_surface_to_png(path, cfg, true, false, false, &sample, scale)
+}
+
+fn push_update_event(hwnd: HWND, ev: UpdateEvent) {
+    if let Ok(mut q) = UPDATE_QUEUE.lock() {
+        q.push(ev);
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_APP_UPDATE, 0, 0);
+    }
+}
+
+fn spawn_update_check(hwnd: HWND) {
+    let gen = UPDATE_GEN.load(Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let ev = match fetch_latest_release() {
+            Ok(rel) => {
+                if is_newer_version(&rel.version, CURRENT_VERSION) {
+                    UpdateEvent::CheckOk { gen, release: Some(rel) }
+                } else {
+                    UpdateEvent::CheckOk { gen, release: None }
+                }
+            }
+            Err(msg) => UpdateEvent::CheckErr { gen, msg },
+        };
+        push_update_event(hwnd, ev);
+    });
+}
+
+fn spawn_update_download(hwnd: HWND, release: ReleaseInfo) {
+    let gen = UPDATE_GEN.load(Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let mut last_pct = u32::MAX;
+        let mut last_bytes = 0u64;
+        let res = download_installer(&release, |received, total| {
+            let denom = total.max(release.size);
+            let pct = if denom > 0 {
+                ((received as f64 / denom as f64) * 100.0).round() as u32
+            } else {
+                0
+            };
+            if pct != last_pct || received.saturating_sub(last_bytes) >= 128 * 1024 {
+                last_pct = pct;
+                last_bytes = received;
+                push_update_event(hwnd, UpdateEvent::Progress { gen, received, total });
+            }
+        });
+        match res {
+            Ok(path) => push_update_event(hwnd, UpdateEvent::Downloaded { gen, path }),
+            Err(msg) => push_update_event(hwnd, UpdateEvent::DownloadErr { gen, msg }),
+        }
+    });
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
@@ -1407,6 +1994,9 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_SETCURSOR => {
+            if (lparam & 0xFFFF) != 1 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             let pointer = OPT_STATE.with(|s| {
                 s.try_borrow()
                     .ok()
@@ -1422,8 +2012,19 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let changed = OPT_STATE.with(|s| {
                 let Ok(mut b) = s.try_borrow_mut() else { return false };
                 let Some(st) = b.as_mut() else { return false };
+                if !st.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent((&mut tme as *mut TRACKMOUSEEVENT) as *mut c_void) != 0 {
+                        st.tracking_leave = true;
+                    }
+                }
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let next = hit_test(st.cfg.hotkey_enabled, st.info_rect, raw_x * inv, raw_y * inv);
+                let next = hit_test(st.cfg.hotkey_enabled, st.info_rect, st.extra_h, raw_x * inv, raw_y * inv);
                 if next != st.hover {
                     st.hover = next;
                     return true;
@@ -1435,6 +2036,95 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             0
         }
+        WM_MOUSELEAVE => {
+            let changed = OPT_STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return false };
+                let Some(st) = b.as_mut() else { return false };
+                st.tracking_leave = false;
+                st.hover.take().is_some()
+            });
+            if changed {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_APP_UPDATE => {
+            let events: Vec<UpdateEvent> = UPDATE_QUEUE
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            let current_gen = UPDATE_GEN.load(Ordering::Relaxed);
+            let mut need_repaint = false;
+            let mut install_job: Option<(InstallUpdateFn, PathBuf)> = None;
+            OPT_STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                let Some(st) = b.as_mut() else { return };
+                for ev in events {
+                    match ev {
+                        UpdateEvent::CheckOk { gen, release } if gen == current_gen => {
+                            if let Some(rel) = release {
+                                let lines = measure_note_lines(&st.fonts, &rel.notes, st.scale);
+                                let new_extra = whats_new_extra_h(lines.len());
+                                st.update_note_lines = lines;
+                                st.update = UpdateStatus::Available(rel);
+                                resize_options_window(st, new_extra);
+                            } else {
+                                st.update_note_lines.clear();
+                                st.update = UpdateStatus::UpToDate;
+                                resize_options_window(st, 0.0);
+                            }
+                            need_repaint = true;
+                        }
+                        UpdateEvent::CheckErr { gen, msg } if gen == current_gen => {
+                            st.update_note_lines.clear();
+                            st.update = UpdateStatus::Error(msg);
+                            resize_options_window(st, 0.0);
+                            need_repaint = true;
+                        }
+                        UpdateEvent::Progress { gen, received, total } if gen == current_gen => {
+                            if let UpdateStatus::Downloading { release, .. } = &st.update {
+                                st.update = UpdateStatus::Downloading {
+                                    release: release.clone(),
+                                    received,
+                                    total,
+                                };
+                                need_repaint = true;
+                            }
+                        }
+                        UpdateEvent::Downloaded { gen, path } if gen == current_gen => {
+                            st.update = UpdateStatus::Installing;
+                            install_job = Some((st.on_install_update, path));
+                            need_repaint = true;
+                        }
+                        UpdateEvent::DownloadErr { gen, msg } if gen == current_gen => {
+                            st.update_note_lines.clear();
+                            st.update = UpdateStatus::Error(msg);
+                            resize_options_window(st, 0.0);
+                            need_repaint = true;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            if need_repaint {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            if let Some((installer_cb, path)) = install_job {
+                if let Err(err) = installer_cb(&path) {
+                    OPT_STATE.with(|s| {
+                        if let Ok(mut b) = s.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.update_note_lines.clear();
+                                st.update = UpdateStatus::Error(err);
+                                resize_options_window(st, 0.0);
+                            }
+                        }
+                    });
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let raw_x = loword_i32(lparam) as f32;
             let raw_y = hiword_i32(lparam) as f32;
@@ -1443,6 +2133,8 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 None,
                 Repaint,
                 BrowseDir,
+                CheckUpdate,
+                StartDownload(ReleaseInfo),
                 Cancel,
                 Save,
             }
@@ -1451,7 +2143,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let Ok(mut b) = s.try_borrow_mut() else { return (ClickAction::None, None) };
                 let Some(st) = b.as_mut() else { return (ClickAction::None, None) };
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let hit = hit_test(st.cfg.hotkey_enabled, st.info_rect, raw_x * inv, raw_y * inv);
+                let hit = hit_test(st.cfg.hotkey_enabled, st.info_rect, st.extra_h, raw_x * inv, raw_y * inv);
 
                 let mut rec_change = None;
                 if hit != Some(HitId::HotkeyBox) && st.recording_hotkey {
@@ -1487,6 +2179,11 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.animating = true;
                         ClickAction::Repaint
                     }
+                    Some(HitId::ToggleAutoCloseShotSet) => {
+                        st.cfg.auto_close_shot_set = !st.cfg.auto_close_shot_set;
+                        st.animating = true;
+                        ClickAction::Repaint
+                    }
                     Some(HitId::InfoPrioritize) => {
                         st.info_pinned = !st.info_pinned;
                         ClickAction::Repaint
@@ -1518,6 +2215,25 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.cfg.save_format = SaveFormat::Bmp;
                         ClickAction::Repaint
                     }
+                    Some(HitId::BtnUpdate) => match st.update.clone() {
+                        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                            st.update_note_lines.clear();
+                            st.update = UpdateStatus::Checking;
+                            resize_options_window(st, 0.0);
+                            ClickAction::CheckUpdate
+                        }
+                        UpdateStatus::Available(rel) => {
+                            st.update = UpdateStatus::Downloading {
+                                release: rel.clone(),
+                                received: 0,
+                                total: rel.size,
+                            };
+                            ClickAction::StartDownload(rel)
+                        }
+                        UpdateStatus::Checking
+                        | UpdateStatus::Downloading { .. }
+                        | UpdateStatus::Installing => ClickAction::None,
+                    },
                     Some(HitId::BtnCancel) => ClickAction::Cancel,
                     Some(HitId::BtnSave) => ClickAction::Save,
                     None => ClickAction::Repaint,
@@ -1545,6 +2261,14 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     SetFocus(hwnd);
+                }
+                ClickAction::CheckUpdate => {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    spawn_update_check(hwnd);
+                }
+                ClickAction::StartDownload(rel) => {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    spawn_update_download(hwnd, rel);
                 }
                 ClickAction::Cancel => {
                     DestroyWindow(hwnd);
@@ -1612,6 +2336,10 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_DESTROY => {
+            UPDATE_GEN.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut q) = UPDATE_QUEUE.lock() {
+                q.clear();
+            }
             KillTimer(hwnd, TIMER_ANIM);
             let _ = timeEndPeriod(1);
             RECORDING_HOTKEY.with(|f| f.set(false));
@@ -1645,23 +2373,27 @@ mod tests {
     #[test]
     fn hit_test_matches_all_controls_and_respects_disabled_hotkey() {
         let info = INFO_ICON_FALLBACK;
-        assert_eq!(hit_test(true, info, 100.0, 120.0), Some(HitId::ToggleNotify));
-        assert_eq!(hit_test(true, info, 100.0, 158.0), Some(HitId::ToggleKeepSel));
-        assert_eq!(hit_test(true, info, 100.0, 196.0), Some(HitId::ToggleCursor));
-        assert_eq!(hit_test(true, info, 100.0, 234.0), Some(HitId::ToggleAutostart));
-        assert_eq!(hit_test(true, info, 100.0, 272.0), Some(HitId::TogglePrioritize));
-        assert_eq!(hit_test(true, info, 190.0, 272.0), Some(HitId::InfoPrioritize));
-        assert_eq!(hit_test(true, info, 100.0, 355.0), Some(HitId::ToggleHotkey));
-        assert_eq!(hit_test(true, info, 410.0, 355.0), Some(HitId::HotkeyBox));
-        assert_eq!(hit_test(false, info, 410.0, 355.0), None);
-        assert_eq!(hit_test(true, info, 386.0, 448.0), Some(HitId::ResetDir));
-        assert_eq!(hit_test(true, info, 462.0, 448.0), Some(HitId::BrowseDir));
-        assert_eq!(hit_test(true, info, 348.0, 511.0), Some(HitId::FmtPng));
-        assert_eq!(hit_test(true, info, 408.0, 511.0), Some(HitId::FmtJpg));
-        assert_eq!(hit_test(true, info, 468.0, 511.0), Some(HitId::FmtBmp));
-        assert_eq!(hit_test(true, info, 365.0, 581.0), Some(HitId::BtnCancel));
-        assert_eq!(hit_test(true, info, 466.0, 581.0), Some(HitId::BtnSave));
-        assert_eq!(hit_test(true, info, 12.0, 12.0), None);
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 120.0), Some(HitId::ToggleNotify));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 158.0), Some(HitId::ToggleKeepSel));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 196.0), Some(HitId::ToggleCursor));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 234.0), Some(HitId::ToggleAutostart));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 272.0), Some(HitId::TogglePrioritize));
+        assert_eq!(hit_test(true, info, 0.0, 190.0, 272.0), Some(HitId::InfoPrioritize));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 310.0), Some(HitId::ToggleAutoCloseShotSet));
+        assert_eq!(hit_test(true, info, 0.0, 100.0, 393.0), Some(HitId::ToggleHotkey));
+        assert_eq!(hit_test(true, info, 0.0, 410.0, 393.0), Some(HitId::HotkeyBox));
+        assert_eq!(hit_test(false, info, 0.0, 410.0, 393.0), None);
+        assert_eq!(hit_test(true, info, 0.0, 386.0, 486.0), Some(HitId::ResetDir));
+        assert_eq!(hit_test(true, info, 0.0, 462.0, 486.0), Some(HitId::BrowseDir));
+        assert_eq!(hit_test(true, info, 0.0, 348.0, 565.0), Some(HitId::FmtPng));
+        assert_eq!(hit_test(true, info, 0.0, 408.0, 565.0), Some(HitId::FmtJpg));
+        assert_eq!(hit_test(true, info, 0.0, 468.0, 565.0), Some(HitId::FmtBmp));
+        assert_eq!(hit_test(true, info, 0.0, 440.0, 650.0), Some(HitId::BtnUpdate));
+        assert_eq!(hit_test(true, info, 0.0, 365.0, 721.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(true, info, 0.0, 466.0, 721.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(true, info, 80.0, 365.0, 801.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(true, info, 80.0, 466.0, 801.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(true, info, 0.0, 12.0, 12.0), None);
     }
 
     #[test]
@@ -1670,6 +2402,7 @@ mod tests {
         assert_eq!((HK_BOX.x + HK_BOX.w) as i32, INNER_R as i32);
         assert_eq!((BTN_BROWSE.x + BTN_BROWSE.w) as i32, INNER_R as i32);
         assert_eq!((FMT_TRACK.x + FMT_TRACK.w) as i32, INNER_R as i32);
-        assert_eq!((BTN_SAVE.x + BTN_SAVE.w) as i32, (CARD_X + CARD_W) as i32);
+        assert_eq!((BTN_UPDATE.x + BTN_UPDATE.w) as i32, INNER_R as i32);
+        assert_eq!((BTN_SAVE_BASE.x + BTN_SAVE_BASE.w) as i32, (CARD_X + CARD_W) as i32);
     }
 }

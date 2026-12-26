@@ -5,6 +5,9 @@ mod clipboard;
 mod config;
 mod options;
 mod overlay;
+mod session;
+mod strip;
+mod updater;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -36,6 +39,7 @@ static HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
 static HK_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 const IDM_CAPTURE: usize = 1001;
+const IDM_SHOW_SET: usize = 1003;
 const IDM_OPTIONS: usize = 1002;
 const IDM_EXIT: usize = 1099;
 
@@ -45,6 +49,7 @@ thread_local! {
     static TRAY_ICON: Cell<HICON> = const { Cell::new(0) };
     static HINSTANCE_GLOBAL: Cell<HINSTANCE> = const { Cell::new(0) };
     static KB_HOOK: Cell<isize> = const { Cell::new(0) };
+    static INSTANCE_MUTEX: Cell<isize> = const { Cell::new(0) };
 }
 
 fn main_hwnd() -> HWND { MAIN_HWND.with(|c| c.get()) }
@@ -55,6 +60,46 @@ fn app_hinst() -> HINSTANCE { HINSTANCE_GLOBAL.with(|c| c.get()) }
 fn set_app_hinst(v: HINSTANCE) { HINSTANCE_GLOBAL.with(|c| c.set(v)); }
 fn kb_hook() -> isize { KB_HOOK.with(|c| c.get()) }
 fn set_kb_hook(v: isize) { KB_HOOK.with(|c| c.set(v)); }
+
+fn release_instance_mutex() {
+    let m = INSTANCE_MUTEX.with(|c| {
+        let old = c.get();
+        c.set(0);
+        old
+    });
+    if m != 0 {
+        unsafe {
+            CloseHandle(m);
+        }
+    }
+}
+
+fn reacquire_instance_mutex() {
+    unsafe {
+        let mutex_name = wide("Local\\CishotSingleInstance");
+        let m = CreateMutexW(ptr::null(), 1, mutex_name.as_ptr());
+        if m != 0 && GetLastError() != ERROR_ALREADY_EXISTS {
+            INSTANCE_MUTEX.with(|c| c.set(m));
+        } else if m != 0 {
+            CloseHandle(m);
+        }
+    }
+}
+
+fn on_install_update(installer_path: &std::path::Path) -> Result<(), String> {
+    release_instance_mutex();
+    if let Err(err) = updater::launch_silent_installer(installer_path) {
+        reacquire_instance_mutex();
+        return Err(err);
+    }
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    Ok(())
+}
 
 fn get_config() -> Config {
     CONFIG.with(|c| c.borrow().clone())
@@ -76,6 +121,44 @@ fn on_selection_saved(rect: RECT) {
     if cfg.keep_selection {
         persist_config(&cfg);
     }
+    set_config(cfg);
+}
+
+fn on_add_to_set(payload: overlay::SnapshotPayload) {
+    strip::add_snapshot(payload);
+}
+
+fn on_overlay_closed() {
+    strip::show_if_nonempty();
+}
+
+fn on_strip_new_capture() {
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
+        }
+    }
+}
+
+fn get_save_cfg() -> (String, config::SaveFormat) {
+    let cfg = get_config();
+    let dir = if cfg.save_dir.is_empty() {
+        config::default_save_dir()
+    } else {
+        cfg.save_dir
+    };
+    (dir, cfg.save_format)
+}
+
+fn get_auto_close_shot_set() -> bool {
+    get_config().auto_close_shot_set
+}
+
+fn on_sheet_layout_changed(layout: config::SheetLayout) {
+    let mut cfg = get_config();
+    cfg.sheet_layout = layout;
+    persist_config(&cfg);
     set_config(cfg);
 }
 
@@ -517,10 +600,22 @@ fn on_options_closed() {
     }
 }
 
-fn on_options_applied(mut new_cfg: Config, autostart: bool) {
+fn merge_options_cfg(old_cfg: &Config, mut incoming: Config) -> Config {
+    // Options does not edit overlay/strip runtime fields; preserve live values.
+    incoming.last_sel = old_cfg.last_sel;
+    incoming.sheet_layout = old_cfg.sheet_layout;
+    incoming.draw_color = old_cfg.draw_color;
+    incoming.text_size = old_cfg.text_size;
+    incoming.stroke_size = old_cfg.stroke_size;
+    incoming.marker_size = old_cfg.marker_size;
+    incoming
+}
+
+fn on_options_applied(incoming_cfg: Config, autostart: bool) {
     unsafe {
         let hwnd = main_hwnd();
         let old_cfg = get_config();
+        let mut new_cfg = merge_options_cfg(&old_cfg, incoming_cfg);
         let prio_changed = old_cfg.prioritize_screenshot != new_cfg.prioritize_screenshot;
         set_autostart(autostart, new_cfg.prioritize_screenshot);
         HK_PRIORITIZE.store(new_cfg.prioritize_screenshot, Ordering::Relaxed);
@@ -580,6 +675,7 @@ unsafe fn start_capture(hwnd: HWND) {
     if overlay::is_overlay_open() {
         return;
     }
+    strip::hide_strip();
     let cfg = get_config();
     let opts = CaptureOptions {
         capture_cursor: cfg.capture_cursor,
@@ -591,11 +687,14 @@ unsafe fn start_capture(hwnd: HWND) {
         text_size: cfg.text_size,
         stroke_size: cfg.stroke_size,
         marker_size: cfg.marker_size,
+        set_count: strip::snapshot_count(),
         on_selection_saved,
         on_color_changed,
         on_text_size_changed,
         on_stroke_size_changed,
         on_marker_size_changed,
+        on_add_to_set,
+        on_overlay_closed,
     };
     overlay::start_capture_overlay(app_hinst(), hwnd, opts, notify_balloon);
 }
@@ -615,6 +714,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     AppendMenuW(menu, MF_STRING, IDM_CAPTURE, wide(&cap_label).as_ptr());
     SetMenuDefaultItem(menu, IDM_CAPTURE as u32, 0);
+    let set_count = strip::snapshot_count();
+    if set_count > 0 {
+        let lbl = format!("Show screenshot set ({})", set_count);
+        AppendMenuW(menu, MF_STRING, IDM_SHOW_SET, wide(&lbl).as_ptr());
+    }
     AppendMenuW(menu, MF_STRING, IDM_OPTIONS, wide("Options...").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, IDM_EXIT, wide("Exit").as_ptr());
@@ -637,6 +741,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         IDM_CAPTURE => {
             PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
         }
+        IDM_SHOW_SET => {
+            strip::show_if_nonempty();
+        }
         IDM_OPTIONS => {
             let cfg = get_config();
             if !cfg.prioritize_screenshot {
@@ -653,9 +760,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 hwnd,
                 cfg,
                 autostart_enabled(),
-                on_options_applied,
-                on_recording_changed,
-                on_options_closed,
+                options::OptionsCallbacks {
+                    on_apply: on_options_applied,
+                    on_recording_changed,
+                    on_install_update,
+                    on_close: on_options_closed,
+                },
             );
         }
         IDM_EXIT => {
@@ -691,6 +801,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_DESTROY => {
+            strip::destroy_strip();
             UnregisterHotKey(hwnd, HOTKEY_ID);
             let prev_hook = kb_hook();
             if prev_hook != 0 {
@@ -1007,9 +1118,18 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let opt_info_path = std::env::temp_dir().join("cishot_options_info_preview.png");
         options::render_options_preview(&opt_info_path.to_string_lossy(), &preview_cfg, true, true, false, 1.25)?;
         lines.push(format!("OPTIONS_INFO_PREVIEW OK: {}", opt_info_path.to_string_lossy()));
+        let opt_upd_path = std::env::temp_dir().join("cishot_options_update_preview.png");
+        options::render_options_update_preview(&opt_upd_path.to_string_lossy(), &preview_cfg, 1.25)?;
+        lines.push(format!("OPTIONS_UPDATE_PREVIEW OK: {}", opt_upd_path.to_string_lossy()));
         let tb_path = std::env::temp_dir().join("cishot_toolbar_preview.png");
         overlay::render_toolbar_preview(&tb_path.to_string_lossy())?;
         lines.push(format!("TOOLBAR_PREVIEW OK: {}", tb_path.to_string_lossy()));
+        let strip_path = std::env::temp_dir().join("cishot_strip_preview.png");
+        strip::render_strip_preview(&strip_path.to_string_lossy())?;
+        lines.push(format!("STRIP_PREVIEW OK: {}", strip_path.to_string_lossy()));
+        let inst_path = std::env::temp_dir().join("cishot_instruction_preview.png");
+        overlay::render_instruction_handle_preview(&inst_path.to_string_lossy())?;
+        lines.push(format!("INSTRUCTION_PREVIEW OK: {}", inst_path.to_string_lossy()));
     }
 
     lines.push(format!(
@@ -1046,7 +1166,7 @@ fn main() {
         let com_init_ok = hr_com == 0 || hr_com == 1;
 
         // Single-instance guard (skip during --selftest; wait briefly on --restart)
-        let _mutex = if !selftest {
+        if !selftest {
             let mutex_name = wide("Local\\CishotSingleInstance");
             let mut m = 0;
             let attempts = if restart { 30 } else { 1 };
@@ -1069,10 +1189,8 @@ fn main() {
                 }
                 return;
             }
-            m
-        } else {
-            0
-        };
+            INSTANCE_MUTEX.with(|c| c.set(m));
+        }
 
         let gdi_in = GdiplusStartupInput {
             GdiplusVersion: 1,
@@ -1109,6 +1227,7 @@ fn main() {
         RegisterClassExW(&wc);
         overlay::register_overlay_class(hinst);
         options::register_options_class(hinst);
+        strip::register_strip_class(hinst);
 
         let title = wide("Cishot");
         let hwnd = CreateWindowExW(
@@ -1127,6 +1246,21 @@ fn main() {
             return;
         }
         set_main_hwnd(hwnd);
+        if !selftest {
+            session::cleanup_stale_sessions();
+            strip::init_strip(
+                hinst,
+                cfg.sheet_layout,
+                strip::StripCallbacks {
+                    owner_hwnd: hwnd,
+                    on_new_capture: on_strip_new_capture,
+                    get_save_cfg,
+                    get_auto_close: get_auto_close_shot_set,
+                    on_layout_changed: on_sheet_layout_changed,
+                    on_notify: notify_balloon,
+                },
+            );
+        }
 
         if selftest {
             let log_path = std::env::temp_dir().join("cishot_selftest.log");
@@ -1188,6 +1322,7 @@ fn main() {
 
         capture::shutdown_fonts();
         GdiplusShutdown(gdi_token);
+        release_instance_mutex();
         if com_init_ok {
             CoUninitialize();
         }
@@ -1210,5 +1345,39 @@ mod tests {
         assert!(!hotkey_should_capture(true, 0, VK_F1, false, false, VK_F1, MOD_CONTROL));
         // Disabled hotkey does not fire
         assert!(!hotkey_should_capture(false, 0, VK_F1, false, false, VK_F1, 0));
+    }
+
+    #[test]
+    fn merge_options_cfg_preserves_live_runtime_fields() {
+        let old = Config {
+            last_sel: Some(RECT::new(10, 20, 300, 400)),
+            sheet_layout: config::SheetLayout::Horizontal,
+            draw_color: 0xFF00_7AFF,
+            text_size: 40,
+            stroke_size: 10,
+            marker_size: 36,
+            auto_close_shot_set: false,
+            ..Default::default()
+        };
+        let incoming = Config {
+            auto_close_shot_set: true,
+            capture_cursor: true,
+            last_sel: None,
+            sheet_layout: config::SheetLayout::Auto,
+            draw_color: 0xFFFF_3B30,
+            text_size: 28,
+            stroke_size: 6,
+            marker_size: 28,
+            ..Default::default()
+        };
+        let merged = merge_options_cfg(&old, incoming);
+        assert!(merged.auto_close_shot_set);
+        assert!(merged.capture_cursor);
+        assert_eq!(merged.last_sel.map(|r| (r.left, r.top, r.right, r.bottom)), Some((10, 20, 300, 400)));
+        assert_eq!(merged.sheet_layout, config::SheetLayout::Horizontal);
+        assert_eq!(merged.draw_color, 0xFF00_7AFF);
+        assert_eq!(merged.text_size, 40);
+        assert_eq!(merged.stroke_size, 10);
+        assert_eq!(merged.marker_size, 36);
     }
 }

@@ -4,10 +4,12 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use crate::capture::{
-    create_geist_font, create_typographic_format, draw_text_pill, estimate_text_pill_bounds,
-    fill_round, lerp_color, measure_text_pill_rect, render_annotations,
-    save_bgra_to_file_with_quality, stroke_round, stroke_round_dashed, text_pill_padding,
-    Annotation, DesktopCapture, TextEdit,
+    contrast_text_color, create_geist_font, create_typographic_format, draw_text_pill,
+    estimate_text_pill_bounds, fill_round, instruction_badge_rect, layout_instruction_bubbles,
+    lerp_color, measure_text_pill_rect, next_instruction_num, outward_int_rect,
+    render_annotations_with_context, save_bgra_to_file_with_quality, stroke_round,
+    stroke_round_dashed, text_pill_padding, Annotation, BlurMode, DesktopCapture, PixelSource,
+    RenderContext, TextEdit, INSTRUCTION_MAX_NUM, INSTRUCTION_TAIL_MIN,
 };
 use crate::clipboard::copy_bgra_reliable;
 use crate::config::{
@@ -15,6 +17,15 @@ use crate::config::{
     MAX_TEXT_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE, MIN_TEXT_SIZE,
 };
 use crate::win32::*;
+
+pub struct SnapshotPayload {
+    pub bgra: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f32,
+    pub comment_count: usize,
+    pub anchor_pt: POINT,
+}
 
 pub struct CaptureOptions {
     pub capture_cursor: bool,
@@ -26,11 +37,14 @@ pub struct CaptureOptions {
     pub text_size: u32,
     pub stroke_size: u32,
     pub marker_size: u32,
+    pub set_count: usize,
     pub on_selection_saved: fn(RECT),
     pub on_color_changed: fn(u32),
     pub on_text_size_changed: fn(u32),
     pub on_stroke_size_changed: fn(u32),
     pub on_marker_size_changed: fn(u32),
+    pub on_add_to_set: fn(SnapshotPayload),
+    pub on_overlay_closed: fn(),
 }
 
 const OVERLAY_CLASS: &str = "Cishot.Overlay";
@@ -93,6 +107,8 @@ const TT_KEY_FONT_PX: f32 = 14.0;
 enum Tool {
     Select,
     Pen,
+    Blur,
+    Instruction,
     Line,
     Arrow,
     Rect,
@@ -115,6 +131,8 @@ enum DragMode {
     ResizeW,
     Drawing,
     MovingText,
+    MovingInstruction,
+    MovingInstructionTail,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +140,7 @@ enum BarGroup {
     Action,
     Edit,
     Size,
+    BlurMode,
 }
 
 #[derive(Clone, Copy)]
@@ -145,10 +164,13 @@ enum ButtonKind {
     Undo,
     Copy,
     Save,
+    AddToSet,
     Close,
     TextDec,
     TextReadout,
     TextInc,
+    BlurMosaic,
+    BlurSolid,
 }
 
 struct OverlayState {
@@ -181,11 +203,22 @@ struct OverlayState {
     stroke_size: u32,
     marker_size: u32,
     text_active: bool,
+    text_edit_idx: Option<usize>,
+    text_edit_color: u32,
+    text_edit_size: u32,
     text_pos: (f32, f32),
     text_buf: String,
     text_cursor: usize,
     text_blink: f32,
     pending_surrogate: Option<u16>,
+    blur_mode: BlurMode,
+    instruction_edit_idx: Option<usize>,
+    instruction_edit_orig: String,
+    hover_instruction: Option<usize>,
+    hover_instruction_tail: Option<usize>,
+    drag_instruction_idx: Option<usize>,
+    drag_instruction_origin: (f32, f32),
+    drag_instruction_tail_origin: Option<(f32, f32)>,
     hover_text: Option<usize>,
     drag_text_idx: Option<usize>,
     drag_text_origin: (f32, f32),
@@ -208,11 +241,14 @@ struct OverlayState {
     save_format: SaveFormat,
     _jpeg_quality: u8,
     save_dir: String,
+    set_count: usize,
     on_selection_saved: fn(RECT),
     on_color_changed: fn(u32),
     on_text_size_changed: fn(u32),
     on_stroke_size_changed: fn(u32),
     on_marker_size_changed: fn(u32),
+    on_add_to_set: fn(SnapshotPayload),
+    on_overlay_closed: fn(),
     on_notify: fn(String, String, u32),
     closing: bool,
 }
@@ -375,11 +411,22 @@ pub fn start_capture_overlay(
                 stroke_size: opts.stroke_size.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE),
                 marker_size: opts.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
                 text_active: false,
+                text_edit_idx: None,
+                text_edit_color: 0,
+                text_edit_size: opts.text_size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
                 text_pos: (0.0, 0.0),
                 text_buf: String::new(),
                 text_cursor: 0,
                 text_blink: 0.0,
                 pending_surrogate: None,
+                blur_mode: BlurMode::Mosaic,
+                instruction_edit_idx: None,
+                instruction_edit_orig: String::new(),
+                hover_instruction: None,
+                hover_instruction_tail: None,
+                drag_instruction_idx: None,
+                drag_instruction_origin: (0.0, 0.0),
+                drag_instruction_tail_origin: None,
                 hover_text: None,
                 drag_text_idx: None,
                 drag_text_origin: (0.0, 0.0),
@@ -402,11 +449,14 @@ pub fn start_capture_overlay(
                 save_format: opts.save_format,
                 _jpeg_quality: opts.jpeg_quality,
                 save_dir: opts.save_dir,
+                set_count: opts.set_count,
                 on_selection_saved: opts.on_selection_saved,
                 on_color_changed: opts.on_color_changed,
                 on_text_size_changed: opts.on_text_size_changed,
                 on_stroke_size_changed: opts.on_stroke_size_changed,
                 on_marker_size_changed: opts.on_marker_size_changed,
+                on_add_to_set: opts.on_add_to_set,
+                on_overlay_closed: opts.on_overlay_closed,
                 on_notify,
                 closing: false,
             });
@@ -431,6 +481,7 @@ unsafe fn close_overlay() {
         KillTimer(st.hwnd, TIMER_FRAME);
         let _ = timeEndPeriod(1);
         st.text_active = false;
+        st.text_edit_idx = None;
         st.text_buf.clear();
         if !st.pill_fmt.is_null() {
             GdipDeleteStringFormat(st.pill_fmt);
@@ -468,8 +519,10 @@ unsafe fn close_overlay() {
             }
             DeleteDC(st.bb_dc);
         }
+        let on_closed = st.on_overlay_closed;
         ShowWindow(st.hwnd, SW_HIDE);
         DestroyWindow(st.hwnd);
+        on_closed();
     }
 }
 
@@ -525,6 +578,38 @@ fn annotation_bounds(ann: &Annotation) -> Option<RECT> {
                 start.1.max(end.1).ceil() as i32 + pad,
             ))
         }
+        Annotation::Blur { start, end, .. } => {
+            let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
+            Some(inflate_rect(RECT::new(x0, y0, x1, y1), 8))
+        }
+        Annotation::Instruction { num, pos, tail, comment, .. } => {
+            let b = instruction_badge_rect(*pos, *num);
+            let mut r = inflate_rect(
+                RECT::new(
+                    b.0.floor() as i32,
+                    b.1.floor() as i32,
+                    (b.0 + b.2).ceil() as i32,
+                    (b.1 + b.3).ceil() as i32,
+                ),
+                12,
+            );
+            if let Some(t) = tail {
+                let tr = RECT::new(t.0.floor() as i32, t.1.floor() as i32, t.0.ceil() as i32, t.1.ceil() as i32);
+                r = union_rect(r, inflate_rect(tr, 18));
+            }
+            if !comment.trim().is_empty() {
+                r = union_rect(
+                    r,
+                    RECT::new(
+                        pos.0.floor() as i32 - 330,
+                        pos.1.floor() as i32 - 140,
+                        pos.0.ceil() as i32 + 330,
+                        pos.1.ceil() as i32 + 140,
+                    ),
+                );
+            }
+            Some(r)
+        }
         Annotation::Text { pos, text, size, .. } => {
             Some(estimate_text_pill_bounds(*pos, text, *size, false))
         }
@@ -555,8 +640,13 @@ fn ui_bounds(st: &OverlayState) -> Option<RECT> {
         }
     }
     if st.text_active {
-        let tb = estimate_text_pill_bounds(st.text_pos, &st.text_buf, st.text_size as f32, true);
+        let tb = estimate_text_pill_bounds(st.text_pos, &st.text_buf, active_text_size(st) as f32, true);
         b = union_rect(b, tb);
+    }
+    if let Some(ci) = st.instruction_edit_idx {
+        if let Some(rc) = instruction_input_rect(st, ci) {
+            b = union_rect(b, inflate_rect(rc, 16));
+        }
     }
     if st.tooltip_spec.is_some() && st.tooltip_anim > 0.01 {
         b = union_rect(b, inflate_rect(st.tooltip_rect, 14));
@@ -571,8 +661,11 @@ fn tooltip_spec_for_button(kind: ButtonKind, cur_color: u32) -> Option<TooltipSp
     match kind {
         ButtonKind::Copy => spec("Copy", &["Ctrl", "C"]),
         ButtonKind::Save => spec("Save", &["Ctrl", "S"]),
+        ButtonKind::AddToSet => spec("Add to set · multi", &[]),
         ButtonKind::Close => spec("Close", &["Esc"]),
         ButtonKind::Tool(Tool::Pen) => spec("Pen", &[]),
+        ButtonKind::Tool(Tool::Blur) => spec("Blur", &[]),
+        ButtonKind::Tool(Tool::Instruction) => spec("Instruction", &[]),
         ButtonKind::Tool(Tool::Line) => spec("Line", &[]),
         ButtonKind::Tool(Tool::Arrow) => spec("Arrow", &[]),
         ButtonKind::Tool(Tool::Rect) => spec("Rectangle", &[]),
@@ -582,6 +675,8 @@ fn tooltip_spec_for_button(kind: ButtonKind, cur_color: u32) -> Option<TooltipSp
         ButtonKind::Undo => spec("Undo", &["Ctrl", "Z"]),
         ButtonKind::TextDec => spec("Decrease size", &["Ctrl", "−"]),
         ButtonKind::TextInc => spec("Increase size", &["Ctrl", "+"]),
+        ButtonKind::BlurMosaic => spec("Mosaic blur", &[]),
+        ButtonKind::BlurSolid => spec("Solid fill", &[]),
         ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => None,
     }
 }
@@ -590,9 +685,12 @@ fn tooltip_side_for_button(kind: ButtonKind) -> TooltipSide {
     match kind {
         ButtonKind::Copy
         | ButtonKind::Save
+        | ButtonKind::AddToSet
         | ButtonKind::Close
         | ButtonKind::TextDec
-        | ButtonKind::TextInc => TooltipSide::Below,
+        | ButtonKind::TextInc
+        | ButtonKind::BlurMosaic
+        | ButtonKind::BlurSolid => TooltipSide::Below,
         _ => TooltipSide::Side,
     }
 }
@@ -821,7 +919,7 @@ fn active_monitor_bounds(st: &OverlayState, r: RECT) -> RECT {
 }
 
 fn action_bar_rect(r: RECT, mon: RECT) -> RECT {
-    let act_w = BAR_PAD * 2 + 3 * ACT_BTN_SIZE + 2 * ACT_BTN_GAP;
+    let act_w = BAR_PAD * 2 + 4 * ACT_BTN_SIZE + 3 * ACT_BTN_GAP;
     let act_h = ACT_BTN_SIZE + BAR_PAD * 2;
     let mut act_x = (r.right - act_w).max(mon.left + 4);
     if act_x + act_w > mon.right - 4 {
@@ -834,9 +932,25 @@ fn action_bar_rect(r: RECT, mon: RECT) -> RECT {
     RECT::new(act_x, act_y, act_x + act_w, act_y + act_h)
 }
 
+fn active_text_color(st: &OverlayState) -> u32 {
+    if st.text_active && st.text_edit_idx.is_some() {
+        st.text_edit_color
+    } else {
+        current_color(st)
+    }
+}
+
+fn active_text_size(st: &OverlayState) -> u32 {
+    if st.text_active && st.text_edit_idx.is_some() {
+        st.text_edit_size
+    } else {
+        st.text_size
+    }
+}
+
 fn active_size_info(st: &OverlayState) -> Option<(u32, u32, u32, i32)> {
     if st.text_active || st.tool == Tool::Text {
-        Some((st.text_size, MIN_TEXT_SIZE, MAX_TEXT_SIZE, TEXT_SIZE_STEP))
+        Some((active_text_size(st), MIN_TEXT_SIZE, MAX_TEXT_SIZE, TEXT_SIZE_STEP))
     } else if st.tool == Tool::Marker {
         Some((st.marker_size, MIN_MARKER_SIZE, MAX_MARKER_SIZE, MARKER_SIZE_STEP))
     } else if matches!(st.tool, Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect) {
@@ -850,10 +964,12 @@ fn text_bar_visible(st: &OverlayState) -> bool {
     st.sel.is_some() && active_size_info(st).is_some()
 }
 
-fn text_bar_rect(r: RECT, mon: RECT) -> RECT {
+fn blur_bar_visible(st: &OverlayState) -> bool {
+    st.sel.is_some() && st.tool == Tool::Blur
+}
+
+fn aux_bar_rect(r: RECT, mon: RECT, w: i32) -> RECT {
     let act = action_bar_rect(r, mon);
-    let gap = 3;
-    let w = BAR_PAD * 2 + ACT_BTN_SIZE + gap + SIZE_READOUT_W + gap + ACT_BTN_SIZE;
     let h = BAR_PAD * 2 + ACT_BTN_SIZE;
 
     let mut x = act.left - w - 8;
@@ -866,6 +982,16 @@ fn text_bar_rect(r: RECT, mon: RECT) -> RECT {
         }
     }
     RECT::new(x, y, x + w, y + h)
+}
+
+fn text_bar_rect(r: RECT, mon: RECT) -> RECT {
+    let gap = 3;
+    aux_bar_rect(r, mon, BAR_PAD * 2 + ACT_BTN_SIZE + gap + SIZE_READOUT_W + gap + ACT_BTN_SIZE)
+}
+
+fn blur_bar_rect(r: RECT, mon: RECT) -> RECT {
+    let gap = 3;
+    aux_bar_rect(r, mon, BAR_PAD * 2 + ACT_BTN_SIZE * 2 + gap)
 }
 
 fn rects_overlap(a: RECT, b: RECT) -> bool {
@@ -892,6 +1018,11 @@ fn color_picker_rects(st: &OverlayState) -> Option<(RECT, Vec<RECT>)> {
         let tb = text_bar_rect(r, mon);
         if rects_overlap(RECT::new(x, y, x + w, y + h), tb) {
             y = tb.bottom + 8;
+        }
+    } else if blur_bar_visible(st) {
+        let bb = blur_bar_rect(r, mon);
+        if rects_overlap(RECT::new(x, y, x + w, y + h), bb) {
+            y = bb.bottom + 8;
         }
     }
     if y + h > mon.bottom - 4 {
@@ -944,7 +1075,7 @@ fn compute_layout(st: &mut OverlayState) {
 
     let mon = active_monitor_bounds(st, r);
 
-    let act_items = [ButtonKind::Copy, ButtonKind::Save, ButtonKind::Close];
+    let act_items = [ButtonKind::Copy, ButtonKind::Save, ButtonKind::AddToSet, ButtonKind::Close];
     let act = action_bar_rect(r, mon);
     for (i, kind) in act_items.iter().enumerate() {
         let bx = act.left + BAR_PAD + (i as i32) * (ACT_BTN_SIZE + ACT_BTN_GAP);
@@ -958,6 +1089,8 @@ fn compute_layout(st: &mut OverlayState) {
 
     let edit_items = [
         ButtonKind::Tool(Tool::Pen),
+        ButtonKind::Tool(Tool::Blur),
+        ButtonKind::Tool(Tool::Instruction),
         ButtonKind::Tool(Tool::Line),
         ButtonKind::Tool(Tool::Arrow),
         ButtonKind::Tool(Tool::Rect),
@@ -1013,6 +1146,22 @@ fn compute_layout(st: &mut OverlayState) {
             kind: ButtonKind::TextInc,
             group: BarGroup::Size,
         });
+    } else if st.tool == Tool::Blur {
+        let bb = blur_bar_rect(r, mon);
+        let gap = 3;
+        let x0 = bb.left + BAR_PAD;
+        let y0 = bb.top + BAR_PAD;
+        st.buttons.push(ToolbarButton {
+            rect: RECT::new(x0, y0, x0 + ACT_BTN_SIZE, y0 + ACT_BTN_SIZE),
+            kind: ButtonKind::BlurMosaic,
+            group: BarGroup::BlurMode,
+        });
+        let xs = x0 + ACT_BTN_SIZE + gap;
+        st.buttons.push(ToolbarButton {
+            rect: RECT::new(xs, y0, xs + ACT_BTN_SIZE, y0 + ACT_BTN_SIZE),
+            kind: ButtonKind::BlurSolid,
+            group: BarGroup::BlurMode,
+        });
     }
 }
 
@@ -1042,13 +1191,388 @@ fn cursor_for_mode(mode: DragMode) -> *const u16 {
         DragMode::ResizeNE | DragMode::ResizeSW => IDC_SIZENESW,
         DragMode::ResizeE | DragMode::ResizeW => IDC_SIZEWE,
         DragMode::ResizeN | DragMode::ResizeS => IDC_SIZENS,
-        DragMode::Moving | DragMode::MovingText => IDC_SIZEALL,
+        DragMode::Moving
+        | DragMode::MovingText
+        | DragMode::MovingInstruction
+        | DragMode::MovingInstructionTail => IDC_SIZEALL,
         _ => IDC_CROSS,
     }
 }
 
 fn can_move_text(tool: Tool) -> bool {
     matches!(tool, Tool::Select | Tool::Text)
+}
+
+fn can_move_instruction(tool: Tool) -> bool {
+    matches!(tool, Tool::Select | Tool::Instruction)
+}
+
+fn is_editing_inline(st: &OverlayState) -> bool {
+    st.text_active || st.instruction_edit_idx.is_some()
+}
+
+const INSTRUCTION_TAIL_HIT_R: f32 = 14.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TailHandleStyle {
+    radius: f32,
+    fill_color: u32,
+    halo_color: u32,
+    halo_width: f32,
+    ring_color: u32,
+    ring_width: f32,
+}
+
+fn instruction_tail_handle_style(
+    tool: Tool,
+    editing_inline: bool,
+    is_dragged: bool,
+    is_hovered: bool,
+) -> Option<TailHandleStyle> {
+    if !can_move_instruction(tool) || editing_inline {
+        return None;
+    }
+    if is_dragged {
+        Some(TailHandleStyle {
+            radius: 8.0,
+            fill_color: 0x16_14141A,
+            halo_color: 0xEE_111115,
+            halo_width: 3.2,
+            ring_color: 0xFF_FFFFFF,
+            ring_width: 2.0,
+        })
+    } else if is_hovered {
+        Some(TailHandleStyle {
+            radius: 7.0,
+            fill_color: 0x16_14141A,
+            halo_color: 0xE0_111115,
+            halo_width: 3.0,
+            ring_color: 0xFA_FFFFFF,
+            ring_width: 1.8,
+        })
+    } else {
+        Some(TailHandleStyle {
+            radius: 6.0,
+            fill_color: 0x14_14141A,
+            halo_color: 0xC8_111115,
+            halo_width: 2.6,
+            ring_color: 0xEC_FFFFFF,
+            ring_width: 1.5,
+        })
+    }
+}
+
+unsafe fn draw_instruction_tail_handle(g: *mut GpGraphics, tip: (f32, f32), style: TailHandleStyle) {
+    let r = style.radius;
+    let d = r * 2.0;
+    let x = tip.0 - r;
+    let y = tip.1 - r;
+    let mut fbr: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(style.fill_color, &mut fbr) == 0 && !fbr.is_null() {
+        GdipFillEllipse(g, fbr, x, y, d, d);
+        GdipDeleteBrush(fbr);
+    }
+    let mut halo: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(style.halo_color, style.halo_width, UnitPixel, &mut halo) == 0 && !halo.is_null() {
+        GdipDrawEllipse(g, halo, x, y, d, d);
+        GdipDeletePen(halo);
+    }
+    let mut ring: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(style.ring_color, style.ring_width, UnitPixel, &mut ring) == 0 && !ring.is_null() {
+        GdipDrawEllipse(g, ring, x, y, d, d);
+        GdipDeletePen(ring);
+    }
+}
+
+fn hit_test_instruction_badge(annotations: &[Annotation], x: i32, y: i32) -> Option<usize> {
+    let xf = x as f32;
+    let yf = y as f32;
+    for (i, ann) in annotations.iter().enumerate().rev() {
+        let Annotation::Instruction { num, pos, .. } = ann else { continue };
+        let b = instruction_badge_rect(*pos, *num);
+        if point_in_box(xf, yf, (b.0 - 4.0, b.1 - 4.0, b.2 + 8.0, b.3 + 8.0)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn hit_test_instruction_tail(annotations: &[Annotation], x: i32, y: i32) -> Option<usize> {
+    let xf = x as f32;
+    let yf = y as f32;
+    for (i, ann) in annotations.iter().enumerate().rev() {
+        let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
+        if (xf - t.0).hypot(yf - t.1) <= INSTRUCTION_TAIL_HIT_R {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn move_instruction_tail(
+    annotations: &mut [Annotation],
+    idx: usize,
+    x: f32,
+    y: f32,
+    bounds: (i32, i32),
+) -> bool {
+    let Some(Annotation::Instruction { pos, tail, .. }) = annotations.get_mut(idx) else {
+        return false;
+    };
+    let nx = x.clamp(0.0, bounds.0 as f32);
+    let ny = y.clamp(0.0, bounds.1 as f32);
+    let dist = (nx - pos.0).hypot(ny - pos.1);
+    let next = if dist > INSTRUCTION_TAIL_MIN { Some((nx, ny)) } else { None };
+    if *tail == next {
+        return false;
+    }
+    *tail = next;
+    true
+}
+
+unsafe fn hit_test_instruction_bubble(st: &OverlayState, x: i32, y: i32) -> Option<usize> {
+    let crop = st
+        .sel
+        .map(|s| {
+            let n = s.normalized();
+            (n.left as f32, n.top as f32, n.width() as f32, n.height() as f32)
+        })
+        .unwrap_or((0.0, 0.0, st.capture.width as f32, st.capture.height as f32));
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    let created = st.bb_dc != 0 && GdipCreateFromHDC(st.bb_dc, &mut g) == 0 && !g.is_null();
+    let bubbles = layout_instruction_bubbles(if created { g } else { ptr::null_mut() }, &st.annotations, crop);
+    if created {
+        GdipDeleteGraphics(g);
+    }
+    bubbles
+        .into_iter()
+        .rev()
+        .find(|(_, l)| point_in_box(x as f32, y as f32, l.box_rect))
+        .map(|(idx, _)| idx)
+}
+
+fn move_instruction_annotation(
+    annotations: &mut [Annotation],
+    idx: usize,
+    origin: (f32, f32),
+    tail_origin: Option<(f32, f32)>,
+    delta: (f32, f32),
+    bounds: (i32, i32),
+) -> bool {
+    let Some(Annotation::Instruction { pos, tail, .. }) = annotations.get_mut(idx) else {
+        return false;
+    };
+    let next = (
+        (origin.0 + delta.0).clamp(0.0, bounds.0 as f32),
+        (origin.1 + delta.1).clamp(0.0, bounds.1 as f32),
+    );
+    if *pos == next {
+        return false;
+    }
+    let applied = (next.0 - origin.0, next.1 - origin.1);
+    *pos = next;
+    *tail = tail_origin.map(|t| (t.0 + applied.0, t.1 + applied.1));
+    true
+}
+
+fn begin_instruction_drag(st: &mut OverlayState, idx: usize, x: i32, y: i32) -> bool {
+    let Some(Annotation::Instruction { pos, tail, .. }) = st.annotations.get(idx) else {
+        return false;
+    };
+    let (origin, tail_origin) = (*pos, *tail);
+    clear_tooltip(st);
+    st.drag = DragMode::MovingInstruction;
+    st.drag_instruction_idx = Some(idx);
+    st.drag_instruction_origin = origin;
+    st.drag_instruction_tail_origin = tail_origin;
+    st.drag_start = (x, y);
+    st.hover_instruction = Some(idx);
+    st.hover_instruction_tail = None;
+    queue_dirty_ui(st);
+    true
+}
+
+fn begin_instruction_tail_drag(st: &mut OverlayState, idx: usize, x: i32, y: i32) -> bool {
+    if !matches!(st.annotations.get(idx), Some(Annotation::Instruction { tail: Some(_), .. })) {
+        return false;
+    }
+    clear_tooltip(st);
+    st.drag = DragMode::MovingInstructionTail;
+    st.drag_instruction_idx = Some(idx);
+    st.drag_start = (x, y);
+    st.hover_instruction = None;
+    st.hover_instruction_tail = Some(idx);
+    queue_dirty_ui(st);
+    true
+}
+
+fn instruction_input_rect(st: &OverlayState, idx: usize) -> Option<RECT> {
+    let Annotation::Instruction { num, pos, .. } = st.annotations.get(idx)? else {
+        return None;
+    };
+    let badge = instruction_badge_rect(*pos, *num);
+    let anchor = RECT::new(
+        badge.0.floor() as i32,
+        badge.1.floor() as i32,
+        (badge.0 + badge.2).ceil() as i32,
+        (badge.1 + badge.3).ceil() as i32,
+    );
+    let est_text_w = (st.text_buf.chars().count() as i32) * 8 + 16;
+    let w = (54 + est_text_w).clamp(240, 380);
+    let h = 38;
+    let gap = 8;
+    let margin = 4;
+    let vw = st.capture.width;
+    let vh = st.capture.height;
+    let cy = (anchor.top + anchor.bottom) / 2;
+    let cx = (anchor.left + anchor.right) / 2;
+
+    let candidates = [
+        (anchor.right + gap, cy - h / 2),
+        (anchor.left - gap - w, cy - h / 2),
+        (cx - w / 2, anchor.bottom + gap),
+        (cx - w / 2, anchor.top - gap - h),
+    ];
+    for (x, y) in candidates {
+        if x >= margin && y >= margin && x + w <= vw - margin && y + h <= vh - margin {
+            return Some(RECT::new(x, y, x + w, y + h));
+        }
+    }
+    let x = (anchor.right + gap).clamp(margin, (vw - margin - w).max(margin));
+    let y = (cy - h / 2).clamp(margin, (vh - margin - h).max(margin));
+    Some(RECT::new(x, y, x + w, y + h))
+}
+
+fn start_instruction_edit(st: &mut OverlayState, idx: usize) {
+    commit_active_edit(st);
+    let Some(Annotation::Instruction { comment, .. }) = st.annotations.get(idx) else {
+        return;
+    };
+    st.instruction_edit_orig = comment.clone();
+    st.text_buf = comment.clone();
+    st.text_cursor = st.text_buf.len();
+    st.text_blink = 0.0;
+    st.pending_surrogate = None;
+    st.instruction_edit_idx = Some(idx);
+    st.hover_instruction = None;
+    st.hover_instruction_tail = None;
+    st.hover_text = None;
+    queue_dirty_ui(st);
+}
+
+fn commit_active_edit(st: &mut OverlayState) {
+    commit_text_edit(st);
+    let Some(idx) = st.instruction_edit_idx.take() else { return };
+    st.pending_surrogate = None;
+    st.instruction_edit_orig.clear();
+    let collapsed = st.text_buf.split_whitespace().collect::<Vec<_>>().join(" ");
+    st.text_buf.clear();
+    st.text_cursor = 0;
+    if let Some(Annotation::Instruction { comment, .. }) = st.annotations.get_mut(idx) {
+        *comment = collapsed;
+    }
+    queue_dirty_ui(st);
+}
+
+fn cancel_active_edit(st: &mut OverlayState) {
+    cancel_text_edit(st);
+    let Some(idx) = st.instruction_edit_idx.take() else { return };
+    st.pending_surrogate = None;
+    st.text_buf.clear();
+    st.text_cursor = 0;
+    let orig = std::mem::take(&mut st.instruction_edit_orig);
+    if let Some(Annotation::Instruction { comment, .. }) = st.annotations.get_mut(idx) {
+        *comment = orig;
+    }
+    queue_dirty_ui(st);
+}
+
+unsafe fn draw_instruction_input(g: *mut GpGraphics, st: &OverlayState, idx: usize) {
+    let (Some(Annotation::Instruction { num, color, .. }), Some(rc)) =
+        (st.annotations.get(idx), instruction_input_rect(st, idx))
+    else {
+        return;
+    };
+    let xf = rc.left as f32;
+    let yf = rc.top as f32;
+    let wf = rc.width() as f32;
+    let hf = rc.height() as f32;
+    fill_round(g, xf - 2.0, yf + 5.0, wf + 4.0, hf + 1.0, 11.0, with_alpha(0x00_000000, 0.08));
+    fill_round(g, xf - 1.0, yf + 3.0, wf + 2.0, hf, 10.0, with_alpha(0x00_000000, 0.14));
+    fill_round(g, xf, yf, wf, hf, 9.0, 0xFA_16161B);
+    stroke_round(g, RectF::new(xf, yf, wf, hf), 9.0, 0xF2_3E3E4A, 1.0);
+    let mut sheen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0x1C_FFFFFF, 1.0, UnitPixel, &mut sheen) == 0 && !sheen.is_null() {
+        GdipDrawLine(g, sheen, xf + 9.0, yf + 1.0, xf + wf - 9.0, yf + 1.0);
+        GdipDeletePen(sheen);
+    }
+
+    let chip_h = 24.0f32;
+    let label = num.to_string();
+    let chip_w = if label.len() <= 2 { chip_h } else { chip_h + (label.len() as f32 - 2.0) * 7.0 };
+    let chip_x = xf + 7.0;
+    let chip_y = yf + (hf - chip_h) * 0.5;
+    fill_round(g, chip_x, chip_y, chip_w, chip_h, chip_h * 0.5, *color);
+    let (cfam, cfont) = create_geist_font(12.5, true);
+    let cfmt = create_typographic_format();
+    if !cfont.is_null() && !cfmt.is_null() {
+        let _ = GdipSetStringFormatAlign(cfmt, StringAlignmentCenter);
+        let _ = GdipSetStringFormatLineAlign(cfmt, StringAlignmentCenter);
+        let wl: Vec<u16> = label.encode_utf16().collect();
+        let crc = RectF::new(chip_x, chip_y + 0.5, chip_w, chip_h);
+        let mut cbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(contrast_text_color(*color), &mut cbr) == 0 && !cbr.is_null() {
+            GdipDrawString(g, wl.as_ptr(), wl.len() as i32, cfont, &crc, cfmt, cbr);
+            GdipDeleteBrush(cbr);
+        }
+    }
+    if !cfmt.is_null() { GdipDeleteStringFormat(cfmt); }
+    if !cfont.is_null() { GdipDeleteFont(cfont); }
+    if !cfam.is_null() { GdipDeleteFontFamily(cfam); }
+
+    let tx = chip_x + chip_w + 9.0;
+    let tw = (xf + wf - 12.0 - tx).max(16.0);
+    let (tfam, tfont) = create_geist_font(14.0, false);
+    let tfmt = create_typographic_format();
+    if !tfont.is_null() && !tfmt.is_null() {
+        let _ = GdipSetStringFormatAlign(tfmt, StringAlignmentNear);
+        let _ = GdipSetStringFormatLineAlign(tfmt, StringAlignmentCenter);
+        let mut state = 0u32;
+        let _ = GdipSaveGraphics(g, &mut state);
+        let _ = GdipSetClipRectI(g, tx.floor() as i32, rc.top, tw.ceil() as i32, rc.height(), CombineModeIntersect);
+        let clamped = st.text_cursor.min(st.text_buf.len());
+        let prefix = &st.text_buf[..clamped];
+        let caret_offset = if prefix.is_empty() {
+            0.0
+        } else {
+            let wp: Vec<u16> = prefix.encode_utf16().collect();
+            let layout = RectF::new(0.0, 0.0, 10000.0, 100.0);
+            let mut bbox = RectF::new(0.0, 0.0, 0.0, 0.0);
+            if GdipMeasureString(g, wp.as_ptr(), wp.len() as i32, tfont, &layout, tfmt, &mut bbox, ptr::null_mut(), ptr::null_mut()) == 0 {
+                bbox.width.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let scroll_x = if st.text_buf.is_empty() { 0.0 } else { (caret_offset - tw + 6.0).max(0.0) };
+        let draw_str = if st.text_buf.is_empty() { "Instruction text" } else { st.text_buf.as_str() };
+        let fg = if st.text_buf.is_empty() { 0xFF_8E8EA0 } else { 0xFF_FAFAFA };
+        let wl: Vec<u16> = draw_str.encode_utf16().collect();
+        let trc = RectF::new(tx - scroll_x, yf, 10000.0, hf);
+        let mut tbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(fg, &mut tbr) == 0 && !tbr.is_null() {
+            GdipDrawString(g, wl.as_ptr(), wl.len() as i32, tfont, &trc, tfmt, tbr);
+            GdipDeleteBrush(tbr);
+        }
+        if (st.text_blink % 1.0) < 0.55 {
+            let cx = tx + caret_offset - scroll_x;
+            fill_round(g, cx, yf + (hf - 18.0) * 0.5, 1.8, 18.0, 0.9, 0xFF_FAFAFA);
+        }
+        let _ = GdipRestoreGraphics(g, state);
+    }
+    if !tfmt.is_null() { GdipDeleteStringFormat(tfmt); }
+    if !tfont.is_null() { GdipDeleteFont(tfont); }
+    if !tfam.is_null() { GdipDeleteFontFamily(tfam); }
 }
 
 fn point_in_box(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
@@ -1188,13 +1712,101 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn commit_text_annotation(
+    annotations: &mut Vec<Annotation>,
+    ann_anim: &mut Vec<f32>,
+    edit_idx: Option<usize>,
+    pos: (f32, f32),
+    raw_text: &str,
+    color: u32,
+    size: f32,
+) {
+    let text = raw_text.trim_end_matches('\n').trim().to_string();
+    if let Some(idx) = edit_idx {
+        if idx < annotations.len() {
+            if text.is_empty() {
+                annotations.remove(idx);
+                if idx < ann_anim.len() {
+                    ann_anim.remove(idx);
+                }
+            } else {
+                annotations[idx] = Annotation::Text {
+                    pos,
+                    text,
+                    color,
+                    size,
+                };
+            }
+        }
+    } else if !text.is_empty() {
+        annotations.push(Annotation::Text {
+            pos,
+            text,
+            color,
+            size,
+        });
+        ann_anim.push(0.0);
+    }
+}
+
 fn start_text_edit(st: &mut OverlayState, x: i32, y: i32) {
-    commit_text_edit(st);
+    commit_active_edit(st);
     st.hover_text = None;
     st.text_active = true;
+    st.text_edit_idx = None;
     st.text_pos = (x as f32, y as f32);
     st.text_buf.clear();
     st.text_cursor = 0;
+    st.text_blink = 0.0;
+    st.pending_surrogate = None;
+    queue_dirty_ui(st);
+}
+
+fn adjusted_text_index_after_commit(
+    edit_idx: Option<usize>,
+    raw_buf: &str,
+    target_idx: usize,
+) -> Option<usize> {
+    let trimmed_empty = raw_buf.trim_end_matches('\n').trim().is_empty();
+    if let Some(prev) = edit_idx {
+        if trimmed_empty {
+            if prev == target_idx {
+                return None;
+            }
+            if prev < target_idx {
+                return Some(target_idx - 1);
+            }
+        }
+    }
+    Some(target_idx)
+}
+
+fn start_existing_text_edit(st: &mut OverlayState, idx: usize) {
+    if st.text_active && st.text_edit_idx == Some(idx) {
+        return;
+    }
+    let Some(Annotation::Text { pos, text, color, size }) = st.annotations.get(idx) else {
+        return;
+    };
+    let (pos, text, color, size) = (*pos, text.clone(), *color, *size);
+    if is_editing_inline(st) {
+        let adj = adjusted_text_index_after_commit(st.text_edit_idx, &st.text_buf, idx);
+        commit_active_edit(st);
+        let Some(adj_idx) = adj else { return };
+        if !matches!(st.annotations.get(adj_idx), Some(Annotation::Text { .. })) {
+            return;
+        }
+        st.text_edit_idx = Some(adj_idx);
+    } else {
+        st.text_edit_idx = Some(idx);
+    }
+    st.hover_text = None;
+    st.text_active = true;
+    st.text_edit_color = color;
+    st.text_edit_size = (size.round() as u32).clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
+    st.text_pos = pos;
+    st.text_cursor = text.len();
+    st.text_buf = text;
     st.text_blink = 0.0;
     st.pending_surrogate = None;
     queue_dirty_ui(st);
@@ -1204,20 +1816,22 @@ fn commit_text_edit(st: &mut OverlayState) {
     if !st.text_active {
         return;
     }
+    let edit_idx = st.text_edit_idx.take();
+    let color = if edit_idx.is_some() { st.text_edit_color } else { current_color(st) };
+    let size = if edit_idx.is_some() { st.text_edit_size } else { st.text_size };
     st.text_active = false;
     st.pending_surrogate = None;
-    let text = st.text_buf.trim_end_matches('\n').trim().to_string();
-    st.text_buf.clear();
+    let raw = std::mem::take(&mut st.text_buf);
     st.text_cursor = 0;
-    if !text.is_empty() {
-        st.annotations.push(Annotation::Text {
-            pos: st.text_pos,
-            text,
-            color: current_color(st),
-            size: st.text_size as f32,
-        });
-        st.ann_anim.push(0.0);
-    }
+    commit_text_annotation(
+        &mut st.annotations,
+        &mut st.ann_anim,
+        edit_idx,
+        st.text_pos,
+        &raw,
+        color,
+        size as f32,
+    );
     st.hover_text = None;
     queue_dirty_ui(st);
 }
@@ -1227,6 +1841,7 @@ fn cancel_text_edit(st: &mut OverlayState) {
         return;
     }
     st.text_active = false;
+    st.text_edit_idx = None;
     st.pending_surrogate = None;
     st.text_buf.clear();
     st.text_cursor = 0;
@@ -1237,7 +1852,15 @@ fn adjust_active_size(st: &mut OverlayState, dir: i32) {
     if dir == 0 {
         return;
     }
-    if st.text_active || st.tool == Tool::Text {
+    if st.text_active && st.text_edit_idx.is_some() {
+        let next = (st.text_edit_size as i32 + dir * TEXT_SIZE_STEP)
+            .clamp(MIN_TEXT_SIZE as i32, MAX_TEXT_SIZE as i32) as u32;
+        if next != st.text_edit_size {
+            st.text_edit_size = next;
+            st.text_blink = 0.0;
+            queue_dirty_ui(st);
+        }
+    } else if st.text_active || st.tool == Tool::Text {
         let next = (st.text_size as i32 + dir * TEXT_SIZE_STEP)
             .clamp(MIN_TEXT_SIZE as i32, MAX_TEXT_SIZE as i32) as u32;
         if next != st.text_size {
@@ -1295,7 +1918,7 @@ unsafe fn do_copy() {
     STATE.with(|s| {
         if let Ok(mut borrow) = s.try_borrow_mut() {
             if let Some(st) = borrow.as_mut() {
-                commit_text_edit(st);
+                commit_active_edit(st);
             }
         }
     });
@@ -1341,11 +1964,62 @@ unsafe fn do_copy() {
     }
 }
 
+unsafe fn do_add_to_set() {
+    STATE.with(|s| {
+        if let Ok(mut borrow) = s.try_borrow_mut() {
+            if let Some(st) = borrow.as_mut() {
+                commit_active_edit(st);
+            }
+        }
+    });
+    let payload = STATE.with(|s| {
+        let mut borrow = s.try_borrow_mut().ok()?;
+        let st = borrow.as_mut()?;
+        let r = st.sel?.normalized();
+        if r.width() < 2 || r.height() < 2 {
+            return None;
+        }
+        let comment_count = st
+            .annotations
+            .iter()
+            .filter(|a| matches!(a, Annotation::Instruction { comment, .. } if !comment.trim().is_empty()))
+            .count();
+        let dpi = GetDpiForWindow(st.hwnd);
+        let scale = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 3.0) } else { 1.0 };
+        let anchor_pt = POINT {
+            x: st.capture.vx + r.left + r.width() / 2,
+            y: st.capture.vy + r.top + r.height() / 2,
+        };
+        let composed = st.capture.compose_region(r, &st.annotations);
+        Some((st.on_notify, st.on_selection_saved, st.on_add_to_set, r, scale, comment_count, anchor_pt, composed))
+    });
+    let Some((notify, on_sel_saved, on_add_to_set, sel_rect, scale, comment_count, anchor_pt, composed)) = payload else {
+        return;
+    };
+    let (bgra, w, h) = match composed {
+        Ok(v) => v,
+        Err(e) => {
+            notify("Cishot error".into(), e, NIIF_ERROR);
+            return;
+        }
+    };
+    on_sel_saved(sel_rect);
+    close_overlay();
+    on_add_to_set(SnapshotPayload {
+        bgra,
+        width: w,
+        height: h,
+        scale,
+        comment_count,
+        anchor_pt,
+    });
+}
+
 unsafe fn do_save() {
     STATE.with(|s| {
         if let Ok(mut borrow) = s.try_borrow_mut() {
             if let Some(st) = borrow.as_mut() {
-                commit_text_edit(st);
+                commit_active_edit(st);
             }
         }
     });
@@ -1437,8 +2111,36 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
 
-        render_annotations(g, &st.annotations, 0.0, 0.0);
+        let src = if st.capture.pixels.is_empty() {
+            None
+        } else {
+            Some(PixelSource {
+                pixels: &st.capture.pixels,
+                width: vw,
+                height: vh,
+            })
+        };
+        let crop = st.sel.map(|s| {
+            let n = s.normalized();
+            (n.left as f32, n.top as f32, n.width() as f32, n.height() as f32)
+        });
+        render_annotations_with_context(
+            g,
+            &st.annotations,
+            &RenderContext {
+                ox: 0.0,
+                oy: 0.0,
+                src,
+                crop,
+                hide_instruction_idx: st.instruction_edit_idx,
+                hide_text_idx: st.text_edit_idx,
+                draw_instruction_bubbles: true,
+            },
+        );
         for (i, ann) in st.annotations.iter().enumerate() {
+            if st.text_edit_idx == Some(i) {
+                continue;
+            }
             let p = st.ann_anim.get(i).copied().unwrap_or(1.0);
             if p < 0.999 {
                 draw_annotation_pulse(g, ann, p);
@@ -1446,7 +2148,7 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
         }
         let frame_text_idx = if st.drag == DragMode::MovingText {
             st.drag_text_idx
-        } else if st.drag == DragMode::None && !st.text_active && can_move_text(st.tool) {
+        } else if st.drag == DragMode::None && !is_editing_inline(st) && can_move_text(st.tool) {
             st.hover_text
         } else {
             None
@@ -1467,9 +2169,43 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                 }
             }
         }
+        let editing_inline = is_editing_inline(st);
+        for (idx, ann) in st.annotations.iter().enumerate() {
+            let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
+            let is_dragged =
+                st.drag == DragMode::MovingInstructionTail && st.drag_instruction_idx == Some(idx);
+            let is_hovered = st.drag == DragMode::None && st.hover_instruction_tail == Some(idx);
+            if let Some(style) =
+                instruction_tail_handle_style(st.tool, editing_inline, is_dragged, is_hovered)
+            {
+                draw_instruction_tail_handle(g, *t, style);
+            }
+        }
         if let Some(active) = &st.active_ann {
             draw_annotation_preview_glow(g, active);
-            render_annotations(g, std::slice::from_ref(active), 0.0, 0.0);
+            render_annotations_with_context(
+                g,
+                std::slice::from_ref(active),
+                &RenderContext {
+                    ox: 0.0,
+                    oy: 0.0,
+                    src,
+                    crop: None,
+                    hide_instruction_idx: None,
+                    hide_text_idx: None,
+                    draw_instruction_bubbles: false,
+                },
+            );
+            if let Annotation::Blur { start, end, .. } = active {
+                let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
+                let frame_rc = RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
+                stroke_round_dashed(g, frame_rc, 1.0, 0xCC_FFFFFF, 1.2, 0.0);
+                stroke_round_dashed(g, frame_rc, 1.0, 0xCC_111115, 1.2, 3.0);
+            } else if let Annotation::Instruction { tail: Some(t), .. } = active {
+                if let Some(style) = instruction_tail_handle_style(st.tool, false, true, false) {
+                    draw_instruction_tail_handle(g, *t, style);
+                }
+            }
         }
         if st.text_active {
             let show_caret = (st.text_blink % 1.0) < 0.55;
@@ -1477,13 +2213,16 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                 g,
                 st.text_pos,
                 &st.text_buf,
-                current_color(st),
-                st.text_size as f32,
+                active_text_color(st),
+                active_text_size(st) as f32,
                 Some(TextEdit {
                     cursor_byte: Some(st.text_cursor),
                     show_caret,
                 }),
             );
+        }
+        if let Some(ci) = st.instruction_edit_idx {
+            draw_instruction_input(g, st, ci);
         }
 
         if let Some(sel_raw) = st.sel {
@@ -1767,6 +2506,22 @@ unsafe fn draw_annotation_pulse(g: *mut GpGraphics, ann: &Annotation, progress: 
                 }
             }
         }
+        Annotation::Blur { start, end, .. } => {
+            let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
+            let x = x0 as f32 - expand * 0.4;
+            let y = y0 as f32 - expand * 0.4;
+            let w = (x1 - x0) as f32 + expand * 0.8;
+            let h = (y1 - y0) as f32 + expand * 0.8;
+            stroke_round(g, RectF::new(x, y, w, h), 2.0, with_alpha(0x00_FFFFFF, fade * 0.7), 1.5);
+        }
+        Annotation::Instruction { num, pos, color, .. } => {
+            let b = instruction_badge_rect(*pos, *num);
+            let x = b.0 - expand * 0.5;
+            let y = b.1 - expand * 0.5;
+            let w = b.2 + expand;
+            let h = b.3 + expand;
+            stroke_round(g, RectF::new(x, y, w, h), h * 0.5, with_alpha(*color, fade), 2.0);
+        }
         Annotation::Text { pos, text, color, size } => {
             let b = estimate_text_pill_bounds(*pos, text, *size, false);
             let bx = (b.left + 16) as f32 - expand * 0.4;
@@ -1805,6 +2560,51 @@ unsafe fn draw_icon(
                 GdipDrawLine(g, pen, cx + 4.5 * s, cy - 4.5 * s, cx + 6.5 * s, cy - 2.5 * s);
                 GdipDrawLine(g, pen, cx - 5.5 * s, cy + 5.5 * s, cx - 6.5 * s, cy + 7.0 * s);
                 GdipDrawLine(g, pen, cx - 6.5 * s, cy + 7.0 * s, cx - 2.5 * s, cy + 6.5 * s);
+            }
+        }
+        ButtonKind::Tool(Tool::Blur) | ButtonKind::BlurMosaic => {
+            let sz = 13.0 * s;
+            let bw = (1.35 * s).clamp(1.6, 2.0);
+            let x = cx - sz * 0.5;
+            let y = cy - sz * 0.5;
+            let inner = sz - bw;
+            let ix = x + bw * 0.5;
+            let iy = y + bw * 0.5;
+            let cell = inner / 3.0;
+            let mut br: *mut GpBrush = ptr::null_mut();
+            if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
+                for (col, row) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
+                    GdipFillRectangle(
+                        g,
+                        br,
+                        ix + col as f32 * cell,
+                        iy + row as f32 * cell,
+                        cell,
+                        cell,
+                    );
+                }
+                GdipDeleteBrush(br);
+            }
+            stroke_round(g, RectF::new(x, y, sz, sz), 1.3 * s, color, bw);
+        }
+        ButtonKind::BlurSolid => {
+            fill_round(g, cx - 6.0 * s, cy - 4.8 * s, 12.0 * s, 9.6 * s, 2.2 * s, color);
+        }
+        ButtonKind::Tool(Tool::Instruction) => {
+            // Ported from WellSnap CaptionIcon (24x24 viewBox, uniform round stroke).
+            let u = 0.86 * s;
+            let sw = (1.6 * u).clamp(1.6, 2.0);
+            let mut ipen: *mut GpPen = ptr::null_mut();
+            if GdipCreatePen1(color, sw, UnitPixel, &mut ipen) == 0 && !ipen.is_null() {
+                GdipSetPenStartCap(ipen, LineCapRound);
+                GdipSetPenEndCap(ipen, LineCapRound);
+                GdipSetPenLineJoin(ipen, LineJoinRound);
+                let r = 3.5 * u;
+                GdipDrawEllipse(g, ipen, cx - 5.5 * u - r, cy - 4.8 * u - r, r * 2.0, r * 2.0);
+                GdipDrawLine(g, ipen, cx + 1.0 * u, cy - 5.8 * u, cx + 8.0 * u, cy - 5.8 * u);
+                GdipDrawLine(g, ipen, cx + 1.0 * u, cy - 1.8 * u, cx + 6.0 * u, cy - 1.8 * u);
+                GdipDrawLine(g, ipen, cx - 3.0 * u, cy - 1.8 * u, cx + 4.0 * u, cy + 6.8 * u);
+                GdipDeletePen(ipen);
             }
         }
         ButtonKind::Tool(Tool::Line) => {
@@ -1868,6 +2668,13 @@ unsafe fn draw_icon(
                 GdipDrawRectangle(g, pen, cx - 6.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s);
                 GdipDrawRectangle(g, pen, cx - 3.5 * s, cy - 6.0 * s, 7.0 * s, 4.0 * s);
                 GdipDrawRectangle(g, pen, cx - 3.5 * s, cy + 1.0 * s, 7.0 * s, 5.0 * s);
+            }
+        }
+        ButtonKind::AddToSet => {
+            if !pen.is_null() {
+                stroke_round(g, RectF::new(cx - 6.0 * s, cy - 4.8 * s, 12.0 * s, 9.6 * s), 1.8 * s, color, (1.5 * s).clamp(1.6, 2.1));
+                GdipDrawLine(g, pen, cx - 2.6 * s, cy, cx + 2.6 * s, cy);
+                GdipDrawLine(g, pen, cx, cy - 2.6 * s, cx, cy + 2.6 * s);
             }
         }
         ButtonKind::Close => {
@@ -1956,7 +2763,7 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
     let panel_shadow = with_alpha(0x00_000000, 0.20 * reveal);
     let panel_border = with_alpha(0x00_A8A8A8, reveal.max(0.25));
 
-    for group in [BarGroup::Action, BarGroup::Edit, BarGroup::Size] {
+    for group in [BarGroup::Action, BarGroup::Edit, BarGroup::Size, BarGroup::BlurMode] {
         let mut iter = st.buttons.iter().filter(|b| b.group == group);
         let Some(first) = iter.next() else { continue };
         let (mut l, mut t, mut r, mut b) = (first.rect.left, first.rect.top, first.rect.right, first.rect.bottom);
@@ -1982,6 +2789,8 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
         let h_amt = st.hover_anim.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         let active = match btn.kind {
             ButtonKind::Tool(t) => st.tool == t,
+            ButtonKind::BlurMosaic => st.blur_mode == BlurMode::Mosaic,
+            ButtonKind::BlurSolid => st.blur_mode == BlurMode::Solid,
             _ => false,
         };
         let size_info = active_size_info(st);
@@ -2031,6 +2840,32 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
         };
         let icon_col = with_alpha(base_icon, reveal.max(0.2));
         draw_icon(g, btn.kind, RectF::new(x, y, w, h), icon_col, sel_color);
+        if btn.kind == ButtonKind::AddToSet && st.set_count > 0 {
+            let label = st.set_count.min(99).to_string();
+            let bd = if label.len() > 1 { 16.0 } else { 14.0 };
+            let bx = x + w - bd + 2.0;
+            let by = y - 2.0;
+            fill_round(g, bx, by, bd, 14.0, 7.0, with_alpha(0x00_3B82F6, reveal.max(0.2)));
+            stroke_round(g, RectF::new(bx, by, bd, 14.0), 7.0, with_alpha(0x00_FFFFFF, reveal.max(0.2)), 1.0);
+            if !st.tooltip_key_font.is_null() && !st.tooltip_fmt.is_null() {
+                let mut br: *mut GpBrush = ptr::null_mut();
+                if GdipCreateSolidFill(with_alpha(0x00_FFFFFF, reveal.max(0.2)), &mut br) == 0 && !br.is_null() {
+                    let wl: Vec<u16> = label.encode_utf16().collect();
+                    let rc = RectF::new(bx, by, bd, 14.0);
+                    let mut bf: *mut GpFont = ptr::null_mut();
+                    if !st.tooltip_fam.is_null()
+                        && GdipCreateFont(st.tooltip_fam, 9.5, FontStyleBold, UnitPixel, &mut bf) == 0
+                        && !bf.is_null()
+                    {
+                        GdipDrawString(g, wl.as_ptr(), wl.len() as i32, bf, &rc, st.tooltip_fmt, br);
+                        GdipDeleteFont(bf);
+                    } else {
+                        GdipDrawString(g, wl.as_ptr(), wl.len() as i32, st.tooltip_key_font, &rc, st.tooltip_fmt, br);
+                    }
+                    GdipDeleteBrush(br);
+                }
+            }
+        }
     }
 
     if st.color_picker_anim > 0.01 {
@@ -2070,11 +2905,30 @@ unsafe fn handle_button_click(kind: ButtonKind) {
             let dirty = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                 let st = borrow.as_mut()?;
-                commit_text_edit(st);
+                commit_active_edit(st);
                 st.tool = if st.tool == t { Tool::Select } else { t };
                 if !can_move_text(st.tool) {
                     st.hover_text = None;
                 }
+                if !can_move_instruction(st.tool) {
+                    st.hover_instruction = None;
+                    st.hover_instruction_tail = None;
+                }
+                queue_dirty_ui(st);
+                st.dirty_pending = false;
+                st.dirty_rect.take().map(|r| (st.hwnd, r))
+            });
+            if let Some((h, r)) = dirty {
+                InvalidateRect(h, &r, 0);
+                UpdateWindow(h);
+            }
+        }
+        ButtonKind::BlurMosaic | ButtonKind::BlurSolid => {
+            let mode = if kind == ButtonKind::BlurSolid { BlurMode::Solid } else { BlurMode::Mosaic };
+            let dirty = STATE.with(|s| {
+                let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                let st = borrow.as_mut()?;
+                st.blur_mode = mode;
                 queue_dirty_ui(st);
                 st.dirty_pending = false;
                 st.dirty_rect.take().map(|r| (st.hwnd, r))
@@ -2116,18 +2970,27 @@ unsafe fn handle_button_click(kind: ButtonKind) {
             }
         }
         ButtonKind::Undo => {
-            let dirty = STATE.with(|s| {
-                let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-                let st = borrow.as_mut()?;
-                commit_text_edit(st);
+            let (release, dirty) = STATE.with(|s| {
+                let Ok(mut borrow) = s.try_borrow_mut() else { return (false, None) };
+                let Some(st) = borrow.as_mut() else { return (false, None) };
+                commit_active_edit(st);
+                let was_dragging = st.drag != DragMode::None;
+                st.drag = DragMode::None;
+                st.active_ann = None;
                 st.annotations.pop();
                 st.ann_anim.pop();
                 st.hover_text = None;
                 st.drag_text_idx = None;
+                st.hover_instruction = None;
+                st.hover_instruction_tail = None;
+                st.drag_instruction_idx = None;
                 queue_dirty_ui(st);
                 st.dirty_pending = false;
-                st.dirty_rect.take().map(|r| (st.hwnd, r))
+                (was_dragging, st.dirty_rect.take().map(|r| (st.hwnd, r)))
             });
+            if release {
+                ReleaseCapture();
+            }
             if let Some((h, r)) = dirty {
                 InvalidateRect(h, &r, 0);
                 UpdateWindow(h);
@@ -2135,6 +2998,7 @@ unsafe fn handle_button_click(kind: ButtonKind) {
         }
         ButtonKind::Copy => do_copy(),
         ButtonKind::Save => do_save(),
+        ButtonKind::AddToSet => do_add_to_set(),
         ButtonKind::Close => close_overlay(),
     }
 }
@@ -2234,7 +3098,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.color_picker_anim = cp_target;
                     }
 
-                    if st.text_active {
+                    if is_editing_inline(st) {
                         let prev_on = (st.text_blink % 1.0) < 0.55;
                         st.text_blink += dt;
                         let next_on = (st.text_blink % 1.0) < 0.55;
@@ -2286,7 +3150,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let dirty = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                 let st = borrow.as_mut()?;
-                if !st.text_active {
+                if !is_editing_inline(st) {
                     return None;
                 }
                 // Ignore control chars (Enter, Backspace, Esc, Ctrl+V, Ctrl+Backspace DEL handled in WM_KEYDOWN)
@@ -2324,21 +3188,23 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-            let text_active = STATE.with(|s| {
-                s.try_borrow().ok().and_then(|b| b.as_ref().map(|st| st.text_active)).unwrap_or(false)
+            let editing_inline = STATE.with(|s| {
+                s.try_borrow().ok().and_then(|b| b.as_ref().map(is_editing_inline)).unwrap_or(false)
             });
-            if text_active {
+            if editing_inline {
                 let dirty = STATE.with(|s| {
                     let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                     let st = borrow.as_mut()?;
                     let mut changed = false;
                     match wparam {
                         VK_ESCAPE => {
-                            cancel_text_edit(st);
+                            cancel_active_edit(st);
                             changed = true;
                         }
                         VK_RETURN => {
-                            if shift {
+                            if st.instruction_edit_idx.is_some() {
+                                commit_active_edit(st);
+                            } else if shift {
                                 let idx = st.text_cursor.min(st.text_buf.len());
                                 st.text_buf.insert(idx, '\n');
                                 st.text_cursor = idx + 1;
@@ -2419,7 +3285,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             changed = true;
                         }
                         VK_V if ctrl => {
-                            if let Some(clip) = read_clipboard_text(st.hwnd) {
+                            if let Some(raw) = read_clipboard_text(st.hwnd) {
+                                let clip = if st.instruction_edit_idx.is_some() {
+                                    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                                } else {
+                                    raw
+                                };
                                 let idx = st.text_cursor.min(st.text_buf.len());
                                 st.text_buf.insert_str(idx, &clip);
                                 st.text_cursor = idx + clip.len();
@@ -2428,11 +3299,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 changed = true;
                             }
                         }
-                        VK_OEM_PLUS | VK_ADD if ctrl => {
+                        VK_OEM_PLUS | VK_ADD if ctrl && st.text_active => {
                             adjust_active_size(st, 1);
                             changed = true;
                         }
-                        VK_OEM_MINUS | VK_SUBTRACT if ctrl => {
+                        VK_OEM_MINUS | VK_SUBTRACT if ctrl && st.text_active => {
                             adjust_active_size(st, -1);
                             changed = true;
                         }
@@ -2494,11 +3365,13 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return 0;
             }
             if ctrl && wparam == ('A' as usize) {
-                let dirty_hwnd = STATE.with(|s| {
-                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-                    let st = borrow.as_mut()?;
+                let (release, dirty_hwnd) = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return (false, None) };
+                    let Some(st) = borrow.as_mut() else { return (false, None) };
+                    let was_dragging = st.drag != DragMode::None;
                     st.sel = Some(RECT::new(0, 0, st.capture.width, st.capture.height));
                     st.drag = DragMode::None;
+                    st.active_ann = None;
                     st.color_picker_open = false;
                     clear_tooltip(st);
                     st.ui_reveal = 1.0;
@@ -2506,8 +3379,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     queue_dirty_full(st);
                     st.dirty_pending = false;
                     st.dirty_rect.take();
-                    Some(st.hwnd)
+                    (was_dragging, Some(st.hwnd))
                 });
+                if release {
+                    ReleaseCapture();
+                }
                 if let Some(h) = dirty_hwnd {
                     InvalidateRect(h, ptr::null(), 0);
                     UpdateWindow(h);
@@ -2523,17 +3399,26 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return 0;
             }
             if ctrl && wparam == VK_Z {
-                let dirty = STATE.with(|s| {
-                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-                    let st = borrow.as_mut()?;
+                let (release, dirty) = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return (false, None) };
+                    let Some(st) = borrow.as_mut() else { return (false, None) };
+                    let was_dragging = st.drag != DragMode::None;
+                    st.drag = DragMode::None;
+                    st.active_ann = None;
                     st.annotations.pop();
                     st.ann_anim.pop();
                     st.hover_text = None;
                     st.drag_text_idx = None;
+                    st.hover_instruction = None;
+                    st.hover_instruction_tail = None;
+                    st.drag_instruction_idx = None;
                     queue_dirty_ui(st);
                     st.dirty_pending = false;
-                    st.dirty_rect.take().map(|r| (st.hwnd, r))
+                    (was_dragging, st.dirty_rect.take().map(|r| (st.hwnd, r)))
                 });
+                if release {
+                    ReleaseCapture();
+                }
                 if let Some((h, r)) = dirty {
                     InvalidateRect(h, &r, 0);
                     UpdateWindow(h);
@@ -2551,7 +3436,13 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             return true;
                         }
                         if st.drag == DragMode::MovingText
-                            || (st.drag == DragMode::None && !st.text_active && st.hover_text.is_some())
+                            || st.drag == DragMode::MovingInstruction
+                            || st.drag == DragMode::MovingInstructionTail
+                            || (st.drag == DragMode::None
+                                && !is_editing_inline(st)
+                                && (st.hover_text.is_some()
+                                    || st.hover_instruction.is_some()
+                                    || st.hover_instruction_tail.is_some()))
                         {
                             SetCursor(LoadCursorW(0, IDC_SIZEALL));
                             return true;
@@ -2585,8 +3476,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if let Some((cp_rect, swatches)) = color_picker_rects(st) {
                     for (i, sw) in swatches.iter().enumerate() {
                         if sw.contains(x, y) {
-                            st.custom_color = PALETTE[i];
-                            (st.on_color_changed)(PALETTE[i]);
+                            if st.text_active && st.text_edit_idx.is_some() {
+                                st.text_edit_color = PALETTE[i];
+                            } else {
+                                st.custom_color = PALETTE[i];
+                                (st.on_color_changed)(PALETTE[i]);
+                            }
                             st.color_picker_open = false;
                             clear_tooltip(st);
                             st.text_blink = 0.0;
@@ -2640,18 +3535,28 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     match st.tool {
                         Tool::Text => {
                             if let Some((idx, (_, _, bw, bh))) = hit_test_text(st, x, y) {
+                                let adj = if st.text_active {
+                                    adjusted_text_index_after_commit(st.text_edit_idx, &st.text_buf, idx)
+                                } else {
+                                    Some(idx)
+                                };
                                 commit_text_edit(st);
-                                if begin_text_drag(st, idx, (bw, bh), x, y) {
-                                    st.dirty_pending = false;
-                                    return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                                if let Some(adj_idx) = adj {
+                                    if begin_text_drag(st, adj_idx, (bw, bh), x, y) {
+                                        st.dirty_pending = false;
+                                        return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                                    }
                                 }
+                                queue_dirty_ui(st);
+                                st.dirty_pending = false;
+                                return (false, st.dirty_rect.take().map(|r| (st.hwnd, r)));
                             }
                             start_text_edit(st, x, y);
                             st.dirty_pending = false;
                             return (false, st.dirty_rect.take().map(|r| (st.hwnd, r)));
                         }
                         Tool::Pen => {
-                            commit_text_edit(st);
+                            commit_active_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Pen {
                                 points: vec![(x as f32, y as f32)],
@@ -2660,7 +3565,60 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             });
                             return (true, None);
                         }
+                        Tool::Blur => {
+                            commit_active_edit(st);
+                            st.drag = DragMode::Drawing;
+                            let p = (x as f32, y as f32);
+                            st.active_ann = Some(Annotation::Blur {
+                                start: p,
+                                end: p,
+                                color: c,
+                                mode: st.blur_mode,
+                            });
+                            return (true, None);
+                        }
+                        Tool::Instruction => {
+                            if let Some(idx) = hit_test_instruction_badge(&st.annotations, x, y) {
+                                commit_active_edit(st);
+                                if begin_instruction_drag(st, idx, x, y) {
+                                    st.dirty_pending = false;
+                                    return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                                }
+                            }
+                            if let Some(idx) = hit_test_instruction_tail(&st.annotations, x, y) {
+                                commit_active_edit(st);
+                                if begin_instruction_tail_drag(st, idx, x, y) {
+                                    st.dirty_pending = false;
+                                    return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                                }
+                            }
+                            if let Some(idx) = hit_test_instruction_bubble(st, x, y) {
+                                start_instruction_edit(st, idx);
+                                st.dirty_pending = false;
+                                return (false, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                            }
+                            commit_active_edit(st);
+                            let count = st
+                                .annotations
+                                .iter()
+                                .filter(|a| matches!(a, Annotation::Instruction { .. }))
+                                .count();
+                            if count >= INSTRUCTION_MAX_NUM as usize {
+                                return (false, None);
+                            }
+                            let num = next_instruction_num(&st.annotations);
+                            st.drag = DragMode::Drawing;
+                            st.active_ann = Some(Annotation::Instruction {
+                                num,
+                                pos: (x as f32, y as f32),
+                                tail: None,
+                                color: c,
+                                comment: String::new(),
+                            });
+                            return (true, None);
+                        }
                         Tool::Marker => {
+                            commit_active_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Marker {
                                 points: vec![(x as f32, y as f32)],
@@ -2670,6 +3628,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             return (true, None);
                         }
                         Tool::Line => {
+                            commit_active_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Line {
                                 start: (x as f32, y as f32),
@@ -2680,6 +3639,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             return (true, None);
                         }
                         Tool::Arrow => {
+                            commit_active_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Arrow {
                                 start: (x as f32, y as f32),
@@ -2690,6 +3650,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             return (true, None);
                         }
                         Tool::Rect => {
+                            commit_active_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Rect {
                                 start: (x as f32, y as f32),
@@ -2707,22 +3668,36 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let r = sel_raw.normalized();
                     let rm = hit_test_resize(r, x, y);
                     if rm != DragMode::None {
-                        commit_text_edit(st);
+                        commit_active_edit(st);
                         clear_tooltip(st);
                         st.drag = rm;
                         st.drag_start = (x, y);
                         st.sel_origin = r;
                         return (true, None);
                     }
+                    if let Some(idx) = hit_test_instruction_badge(&st.annotations, x, y) {
+                        commit_active_edit(st);
+                        if begin_instruction_drag(st, idx, x, y) {
+                            st.dirty_pending = false;
+                            return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                        }
+                    }
+                    if let Some(idx) = hit_test_instruction_tail(&st.annotations, x, y) {
+                        commit_active_edit(st);
+                        if begin_instruction_tail_drag(st, idx, x, y) {
+                            st.dirty_pending = false;
+                            return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                        }
+                    }
                     if let Some((idx, (_, _, bw, bh))) = hit_test_text(st, x, y) {
-                        commit_text_edit(st);
+                        commit_active_edit(st);
                         if begin_text_drag(st, idx, (bw, bh), x, y) {
                             st.dirty_pending = false;
                             return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
                         }
                     }
                     if r.contains(x, y) {
-                        commit_text_edit(st);
+                        commit_active_edit(st);
                         clear_tooltip(st);
                         st.drag = DragMode::Moving;
                         st.drag_start = (x, y);
@@ -2732,12 +3707,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
 
                 // Start fresh selection anywhere across all 3 monitors
-                commit_text_edit(st);
+                commit_active_edit(st);
                 clear_tooltip(st);
                 st.sel = Some(RECT::new(x, y, x, y));
                 st.annotations.clear();
                 st.hover_text = None;
                 st.drag_text_idx = None;
+                st.hover_instruction = None;
+                st.hover_instruction_tail = None;
+                st.drag_instruction_idx = None;
                 st.tool = Tool::Select;
                 st.drag = DragMode::Selecting;
                 st.drag_start = (x, y);
@@ -2789,9 +3767,43 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             if btn_changed {
                                 st.hover_btn = new_hover;
                             }
+                            let over_resize = st.tool == Tool::Select
+                                && st.sel.is_some_and(|s| hit_test_resize(s.normalized(), x, y) != DragMode::None);
+                            let new_hover_instruction = if new_hover.is_none()
+                                && new_cp_hover.is_none()
+                                && !over_resize
+                                && !is_editing_inline(st)
+                                && can_move_instruction(st.tool)
+                            {
+                                hit_test_instruction_badge(&st.annotations, x, y)
+                            } else {
+                                None
+                            };
+                            let instruction_hover_changed = new_hover_instruction != st.hover_instruction;
+                            if instruction_hover_changed {
+                                st.hover_instruction = new_hover_instruction;
+                            }
+                            let new_hover_instruction_tail = if new_hover.is_none()
+                                && new_cp_hover.is_none()
+                                && !over_resize
+                                && new_hover_instruction.is_none()
+                                && !is_editing_inline(st)
+                                && can_move_instruction(st.tool)
+                            {
+                                hit_test_instruction_tail(&st.annotations, x, y)
+                            } else {
+                                None
+                            };
+                            let instruction_tail_hover_changed = new_hover_instruction_tail != st.hover_instruction_tail;
+                            if instruction_tail_hover_changed {
+                                st.hover_instruction_tail = new_hover_instruction_tail;
+                            }
                             let new_hover_text = if new_hover.is_none()
                                 && new_cp_hover.is_none()
-                                && !st.text_active
+                                && !over_resize
+                                && new_hover_instruction.is_none()
+                                && new_hover_instruction_tail.is_none()
+                                && !is_editing_inline(st)
                                 && can_move_text(st.tool)
                             {
                                 hit_test_text(st, x, y).map(|(i, _)| i)
@@ -2805,12 +3817,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             if hover_changed || btn_changed {
                                 update_tooltip(st);
                                 queue_dirty_ui(st);
-                            } else if text_hover_changed {
+                            } else if text_hover_changed || instruction_hover_changed || instruction_tail_hover_changed {
                                 queue_dirty_ui(st);
                             }
                             if new_hover.is_some() || new_cp_hover.is_some() {
                                 SetCursor(LoadCursorW(0, IDC_HAND));
-                            } else if new_hover_text.is_some() {
+                            } else if new_hover_text.is_some()
+                                || new_hover_instruction.is_some()
+                                || new_hover_instruction_tail.is_some()
+                            {
                                 SetCursor(LoadCursorW(0, IDC_SIZEALL));
                             } else if let Some(sel) = st.sel {
                                 if st.tool == Tool::Text {
@@ -2871,8 +3886,17 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                     }
                                     Annotation::Line { end, .. }
                                     | Annotation::Arrow { end, .. }
-                                    | Annotation::Rect { end, .. } => {
+                                    | Annotation::Rect { end, .. }
+                                    | Annotation::Blur { end, .. } => {
                                         *end = (x as f32, y as f32);
+                                    }
+                                    Annotation::Instruction { pos, tail, .. } => {
+                                        let dist = (x as f32 - pos.0).hypot(y as f32 - pos.1);
+                                        *tail = if dist > INSTRUCTION_TAIL_MIN {
+                                            Some((x as f32, y as f32))
+                                        } else {
+                                            None
+                                        };
                                     }
                                     Annotation::Text { .. } => {}
                                 }
@@ -2889,6 +3913,35 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                     st.drag_text_origin,
                                     st.drag_text_size,
                                     (dx, dy),
+                                    (st.capture.width, st.capture.height),
+                                ) {
+                                    queue_dirty_ui(st);
+                                }
+                            }
+                        }
+                        DragMode::MovingInstruction => {
+                            if let Some(idx) = st.drag_instruction_idx {
+                                let dx = (x - st.drag_start.0) as f32;
+                                let dy = (y - st.drag_start.1) as f32;
+                                if move_instruction_annotation(
+                                    &mut st.annotations,
+                                    idx,
+                                    st.drag_instruction_origin,
+                                    st.drag_instruction_tail_origin,
+                                    (dx, dy),
+                                    (st.capture.width, st.capture.height),
+                                ) {
+                                    queue_dirty_ui(st);
+                                }
+                            }
+                        }
+                        DragMode::MovingInstructionTail => {
+                            if let Some(idx) = st.drag_instruction_idx {
+                                if move_instruction_tail(
+                                    &mut st.annotations,
+                                    idx,
+                                    x as f32,
+                                    y as f32,
                                     (st.capture.width, st.capture.height),
                                 ) {
                                     queue_dirty_ui(st);
@@ -2923,12 +3976,34 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if st.drag != DragMode::None {
                     if st.drag == DragMode::Drawing {
                         if let Some(ann) = st.active_ann.take() {
-                            st.annotations.push(ann);
-                            st.ann_anim.push(0.0);
+                            let is_valid = match &ann {
+                                Annotation::Blur { start, end, .. } => {
+                                    (end.0 - start.0).abs() >= 3.0 && (end.1 - start.1).abs() >= 3.0
+                                }
+                                _ => true,
+                            };
+                            let is_instruction = matches!(ann, Annotation::Instruction { .. });
+                            if is_valid {
+                                let new_idx = st.annotations.len();
+                                st.annotations.push(ann);
+                                st.ann_anim.push(0.0);
+                                if is_instruction {
+                                    st.drag = DragMode::None;
+                                    start_instruction_edit(st, new_idx);
+                                    st.dirty_pending = false;
+                                    return (true, st.dirty_rect.take());
+                                }
+                            }
                         }
                     } else if st.drag == DragMode::MovingText {
                         st.drag_text_idx = None;
                         st.hover_text = hit_test_text(st, x, y).map(|(i, _)| i);
+                    } else if st.drag == DragMode::MovingInstruction {
+                        st.drag_instruction_idx = None;
+                        st.hover_instruction = hit_test_instruction_badge(&st.annotations, x, y);
+                    } else if st.drag == DragMode::MovingInstructionTail {
+                        st.drag_instruction_idx = None;
+                        st.hover_instruction_tail = hit_test_instruction_tail(&st.annotations, x, y);
                     } else if let Some(sel) = st.sel {
                         let n = sel.normalized();
                         if n.width() < 4 || n.height() < 4 {
@@ -2953,6 +4028,36 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             0
         }
+        WM_LBUTTONDBLCLK => {
+            let x = loword_i32(lparam);
+            let y = hiword_i32(lparam);
+            let dirty = STATE.with(|s| {
+                let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                let st = borrow.as_mut()?;
+                if can_move_instruction(st.tool) {
+                    let hit = hit_test_instruction_badge(&st.annotations, x, y)
+                        .or_else(|| hit_test_instruction_bubble(st, x, y));
+                    if let Some(idx) = hit {
+                        start_instruction_edit(st, idx);
+                        st.dirty_pending = false;
+                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
+                    }
+                }
+                if can_move_text(st.tool) {
+                    if let Some((idx, _)) = hit_test_text(st, x, y) {
+                        start_existing_text_edit(st, idx);
+                        st.dirty_pending = false;
+                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
+                    }
+                }
+                None
+            });
+            if let Some((h, r)) = dirty {
+                InvalidateRect(h, &r, 0);
+                UpdateWindow(h);
+            }
+            0
+        }
         WM_RBUTTONUP => {
             close_overlay();
             0
@@ -2963,8 +4068,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
 pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
     let pw = 760i32;
-    let ph = 540i32;
-    let sel = RECT::new(152, 74, 574, 405);
+    let ph = 560i32;
+    let sel = RECT::new(152, 66, 574, 412);
     let mut bgra = vec![0u8; (pw * ph * 4) as usize];
     for y in 0..ph {
         for x in 0..pw {
@@ -2991,6 +4096,8 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
 
     fn noop_rect(_: RECT) {}
     fn noop_u32(_: u32) {}
+    fn noop_add(_: SnapshotPayload) {}
+    fn noop_closed() {}
     fn noop_notify(_: String, _: String, _: u32) {}
 
     unsafe {
@@ -3006,31 +4113,29 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
             GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
             GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
 
-            // Subtle mock app card inside the capture region so the overlay reads like real usage
-            fill_round(g, 60.0, 56.0, 640.0, 408.0, 12.0, 0xFF_0E1219);
-            stroke_round(g, RectF::new(60.0, 56.0, 640.0, 408.0), 12.0, 0xFF_1D2430, 1.0);
-            fill_round(g, 92.0, 118.0, 576.0, 48.0, 8.0, 0xFF_131922);
-            fill_round(g, 92.0, 184.0, 320.0, 16.0, 5.0, 0xFF_1B2330);
-            fill_round(g, 92.0, 212.0, 260.0, 12.0, 5.0, 0xFF_161D28);
-            fill_round(g, 92.0, 246.0, 440.0, 12.0, 5.0, 0xFF_161D28);
-            fill_round(g, 92.0, 272.0, 390.0, 12.0, 5.0, 0xFF_161D28);
-            fill_round(g, 92.0, 316.0, 576.0, 112.0, 8.0, 0xFF_131922);
+            fill_round(g, 60.0, 48.0, 640.0, 424.0, 12.0, 0xFF_0E1219);
+            stroke_round(g, RectF::new(60.0, 48.0, 640.0, 424.0), 12.0, 0xFF_1D2430, 1.0);
+            fill_round(g, 92.0, 110.0, 576.0, 48.0, 8.0, 0xFF_131922);
+            fill_round(g, 92.0, 176.0, 320.0, 16.0, 5.0, 0xFF_1B2330);
+            fill_round(g, 92.0, 204.0, 260.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 238.0, 440.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 264.0, 390.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 308.0, 576.0, 120.0, 8.0, 0xFF_131922);
 
-            // Brighten the selected window portion to match the real undimmed region punch-out
             GdipSetClipRectI(g, sel.left, sel.top, sel.width(), sel.height(), COMBINE_MODE_REPLACE);
-            fill_round(g, 120.0, 86.0, 520.0, 360.0, 10.0, 0xFF_161D28);
-            fill_round(g, 178.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
-            fill_round(g, 200.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
-            fill_round(g, 222.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
-            fill_round(g, 178.0, 152.0, 366.0, 76.0, 8.0, 0xFF_1E2736);
-            stroke_round(g, RectF::new(178.0, 152.0, 366.0, 76.0), 8.0, 0xFF_2D3A4F, 1.0);
-            fill_round(g, 198.0, 172.0, 180.0, 12.0, 4.0, 0xFF_64748B);
-            fill_round(g, 198.0, 194.0, 290.0, 10.0, 4.0, 0xFF_3E4C63);
-            fill_round(g, 178.0, 252.0, 220.0, 12.0, 4.0, 0xFF_475569);
-            fill_round(g, 178.0, 276.0, 320.0, 10.0, 4.0, 0xFF_334155);
-            fill_round(g, 178.0, 300.0, 270.0, 10.0, 4.0, 0xFF_334155);
-            fill_round(g, 178.0, 340.0, 160.0, 38.0, 7.0, 0xFF_2563EB);
-            fill_round(g, 354.0, 340.0, 190.0, 38.0, 7.0, 0xFF_1E2736);
+            fill_round(g, 120.0, 78.0, 520.0, 368.0, 10.0, 0xFF_161D28);
+            fill_round(g, 178.0, 104.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 200.0, 104.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 222.0, 104.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 178.0, 140.0, 366.0, 74.0, 8.0, 0xFF_1E2736);
+            stroke_round(g, RectF::new(178.0, 140.0, 366.0, 74.0), 8.0, 0xFF_2D3A4F, 1.0);
+            fill_round(g, 198.0, 160.0, 180.0, 12.0, 4.0, 0xFF_64748B);
+            fill_round(g, 198.0, 182.0, 290.0, 10.0, 4.0, 0xFF_3E4C63);
+            fill_round(g, 178.0, 240.0, 210.0, 12.0, 4.0, 0xFF_475569);
+            fill_round(g, 178.0, 266.0, 220.0, 10.0, 4.0, 0xFF_334155);
+            fill_round(g, 178.0, 290.0, 180.0, 10.0, 4.0, 0xFF_334155);
+            fill_round(g, 178.0, 344.0, 160.0, 38.0, 7.0, 0xFF_2563EB);
+            fill_round(g, 354.0, 344.0, 190.0, 38.0, 7.0, 0xFF_1E2736);
             GdipResetClip(g);
 
             let (pill_fam, pill_font) = create_geist_font(13.5, true);
@@ -3067,22 +4172,35 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 color_hover: None,
                 annotations: vec![
                     Annotation::Rect {
-                        start: (190.0, 162.0),
-                        end: (502.0, 218.0),
+                        start: (190.0, 150.0),
+                        end: (504.0, 204.0),
                         color: 0xFF3B_82F6,
                         width: 4.0,
                     },
+                    Annotation::Blur {
+                        start: (178.0, 234.0),
+                        end: (406.0, 282.0),
+                        color: 0xFF1C_1C1E,
+                        mode: BlurMode::Mosaic,
+                    },
+                    Annotation::Instruction {
+                        num: 1,
+                        pos: (302.0, 314.0),
+                        tail: Some((346.0, 276.0)),
+                        color: 0xFFFF_3B30,
+                        comment: "Hidden key".into(),
+                    },
                     Annotation::Arrow {
-                        start: (442.0, 278.0),
-                        end: (382.0, 222.0),
+                        start: (454.0, 250.0),
+                        end: (410.0, 210.0),
                         color: 0xFFFF_3B30,
                         width: 4.0,
                     },
                     Annotation::Text {
-                        pos: (388.0, 284.0),
+                        pos: (424.0, 254.0),
                         text: "Highlight".into(),
                         color: 0xFFFF_3B30,
-                        size: 24.0,
+                        size: 22.0,
                     },
                 ],
                 ann_anim: Vec::new(),
@@ -3101,11 +4219,22 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 stroke_size: 4,
                 marker_size: DEFAULT_MARKER_SIZE,
                 text_active: false,
+                text_edit_idx: None,
+                text_edit_color: 0,
+                text_edit_size: DEFAULT_TEXT_SIZE,
                 text_pos: (0.0, 0.0),
                 text_buf: String::new(),
                 text_cursor: 0,
                 text_blink: 0.0,
                 pending_surrogate: None,
+                blur_mode: BlurMode::Mosaic,
+                instruction_edit_idx: None,
+                instruction_edit_orig: String::new(),
+                hover_instruction: None,
+                hover_instruction_tail: None,
+                drag_instruction_idx: None,
+                drag_instruction_origin: (0.0, 0.0),
+                drag_instruction_tail_origin: None,
                 hover_text: None,
                 drag_text_idx: None,
                 drag_text_origin: (0.0, 0.0),
@@ -3128,18 +4257,34 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 save_format: SaveFormat::Png,
                 _jpeg_quality: 100,
                 save_dir: String::new(),
+                set_count: 0,
                 on_selection_saved: noop_rect,
                 on_color_changed: noop_u32,
                 on_text_size_changed: noop_u32,
                 on_stroke_size_changed: noop_u32,
                 on_marker_size_changed: noop_u32,
+                on_add_to_set: noop_add,
+                on_overlay_closed: noop_closed,
                 on_notify: noop_notify,
                 closing: false,
             };
             st.hover_anim[1] = 1.0;
 
+            let snap_pixels = bgra.clone();
             compute_layout(&mut st);
-            render_annotations(g, &st.annotations, 0.0, 0.0);
+            render_annotations_with_context(
+                g,
+                &st.annotations,
+                &RenderContext {
+                    ox: 0.0,
+                    oy: 0.0,
+                    src: Some(PixelSource { pixels: &snap_pixels, width: pw, height: ph }),
+                    crop: Some((sel.left as f32, sel.top as f32, sel.width() as f32, sel.height() as f32)),
+                    hide_instruction_idx: None,
+                    hide_text_idx: None,
+                    draw_instruction_bubbles: true,
+                },
+            );
             draw_selection_chrome(g, &st, sel, pw);
             draw_toolbars(g, &st);
 
@@ -3180,6 +4325,117 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
     save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
 }
 
+pub(crate) fn render_instruction_handle_preview(path: &str) -> Result<(), String> {
+    let pw = 760i32;
+    let ph = 300i32;
+    let mut bgra = vec![0u8; (pw * ph * 4) as usize];
+    for y in 0..ph {
+        for x in 0..pw {
+            let idx = ((y * pw + x) * 4) as usize;
+            let checker = ((x / 20) + (y / 20)) % 2 == 0;
+            let v: u8 = if y < ph / 2 {
+                if checker { 238 } else { 222 }
+            } else if checker {
+                32
+            } else {
+                44
+            };
+            bgra[idx] = v;
+            bgra[idx + 1] = v;
+            bgra[idx + 2] = v;
+            bgra[idx + 3] = 255;
+        }
+    }
+    let anns = vec![
+        Annotation::Instruction {
+            num: 1,
+            pos: (80.0, 56.0),
+            tail: Some((146.0, 114.0)),
+            color: 0xFFFF_3B30,
+            comment: "Idle handle".into(),
+        },
+        Annotation::Instruction {
+            num: 2,
+            pos: (330.0, 56.0),
+            tail: Some((396.0, 114.0)),
+            color: 0xFF00_7AFF,
+            comment: "Hover handle".into(),
+        },
+        Annotation::Instruction {
+            num: 3,
+            pos: (580.0, 56.0),
+            tail: Some((646.0, 114.0)),
+            color: 0xFF34_C759,
+            comment: "Drag handle".into(),
+        },
+        Annotation::Instruction {
+            num: 4,
+            pos: (80.0, 206.0),
+            tail: Some((146.0, 264.0)),
+            color: 0xFFFF_CC00,
+            comment: "Idle (dark)".into(),
+        },
+        Annotation::Instruction {
+            num: 5,
+            pos: (330.0, 206.0),
+            tail: Some((396.0, 264.0)),
+            color: 0xFFAF_52DE,
+            comment: "Hover (dark)".into(),
+        },
+        Annotation::Instruction {
+            num: 6,
+            pos: (580.0, 206.0),
+            tail: Some((646.0, 264.0)),
+            color: 0xFFFF_3B30,
+            comment: "Exported (no ring)".into(),
+        },
+    ];
+    let src_copy = bgra.clone();
+    unsafe {
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(pw, ph, pw * 4, PixelFormat32bppARGB, bgra.as_mut_ptr(), &mut bmp) != 0
+            || bmp.is_null()
+        {
+            return Err("GdipCreateBitmapFromScan0 failed for instruction handle preview".into());
+        }
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            render_annotations_with_context(
+                g,
+                &anns,
+                &RenderContext {
+                    ox: 0.0,
+                    oy: 0.0,
+                    src: Some(PixelSource { pixels: &src_copy, width: pw, height: ph }),
+                    crop: Some((0.0, 0.0, pw as f32, ph as f32)),
+                    hide_instruction_idx: None,
+                    hide_text_idx: None,
+                    draw_instruction_bubbles: true,
+                },
+            );
+            // Draw overlay-only grab handles on indices 0..=4; leave #6 (idx 5) bare to mirror export.
+            for (idx, ann) in anns.iter().enumerate() {
+                if idx == 5 {
+                    continue;
+                }
+                let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
+                let is_hovered = idx == 1 || idx == 4;
+                let is_dragged = idx == 2;
+                if let Some(style) =
+                    instruction_tail_handle_style(Tool::Instruction, false, is_dragged, is_hovered)
+                {
+                    draw_instruction_tail_handle(g, *t, style);
+                }
+            }
+            GdipDeleteGraphics(g);
+        }
+        GdipDisposeImage(bmp);
+    }
+    save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3194,16 +4450,21 @@ mod tests {
         };
         check(ButtonKind::Copy, "Copy", &["Ctrl", "C"]);
         check(ButtonKind::Save, "Save", &["Ctrl", "S"]);
+        check(ButtonKind::AddToSet, "Add to set · multi", &[]);
         check(ButtonKind::Close, "Close", &["Esc"]);
         check(ButtonKind::Undo, "Undo", &["Ctrl", "Z"]);
         check(ButtonKind::TextDec, "Decrease size", &["Ctrl", "−"]);
         check(ButtonKind::TextInc, "Increase size", &["Ctrl", "+"]);
         check(ButtonKind::Tool(Tool::Pen), "Pen", &[]);
+        check(ButtonKind::Tool(Tool::Blur), "Blur", &[]);
+        check(ButtonKind::Tool(Tool::Instruction), "Instruction", &[]);
         check(ButtonKind::Tool(Tool::Line), "Line", &[]);
         check(ButtonKind::Tool(Tool::Arrow), "Arrow", &[]);
         check(ButtonKind::Tool(Tool::Rect), "Rectangle", &[]);
         check(ButtonKind::Tool(Tool::Marker), "Marker", &[]);
         check(ButtonKind::Tool(Tool::Text), "Text", &[]);
+        check(ButtonKind::BlurMosaic, "Mosaic blur", &[]);
+        check(ButtonKind::BlurSolid, "Solid fill", &[]);
         let color_s = tooltip_spec_for_button(ButtonKind::Color, 0xFFFF_3B30).unwrap();
         assert_eq!(color_s.label, "Color");
         assert_eq!(color_s.swatch, Some(0xFFFF_3B30));
@@ -3257,10 +4518,18 @@ mod tests {
         assert!(can_move_text(Tool::Select));
         assert!(can_move_text(Tool::Text));
         assert!(!can_move_text(Tool::Pen));
+        assert!(!can_move_text(Tool::Blur));
+        assert!(!can_move_text(Tool::Instruction));
         assert!(!can_move_text(Tool::Line));
         assert!(!can_move_text(Tool::Arrow));
         assert!(!can_move_text(Tool::Rect));
         assert!(!can_move_text(Tool::Marker));
+
+        assert!(can_move_instruction(Tool::Select));
+        assert!(can_move_instruction(Tool::Instruction));
+        assert!(!can_move_instruction(Tool::Pen));
+        assert!(!can_move_instruction(Tool::Blur));
+        assert!(!can_move_instruction(Tool::Text));
 
         assert!(point_in_box(10.0, 20.0, (10.0, 20.0, 80.0, 30.0)));
         assert!(point_in_box(90.0, 50.0, (10.0, 20.0, 80.0, 30.0)));
@@ -3288,5 +4557,114 @@ mod tests {
             _ => panic!("expected text annotation"),
         }
         assert!(!move_text_annotation(&mut anns, 1, (680.0, 552.0), (120.0, 48.0), (0.0, 0.0), (800, 600)));
+    }
+
+    #[test]
+    fn commit_text_annotation_updates_or_deletes_existing() {
+        let mut anns = vec![Annotation::Text {
+            pos: (10.0, 20.0),
+            text: "Old".into(),
+            color: 0xFFFF_3B30,
+            size: 24.0,
+        }];
+        let mut anim = vec![1.0];
+
+        commit_text_annotation(&mut anns, &mut anim, Some(0), (10.0, 20.0), "Updated\n", 0xFF00_7AFF, 32.0);
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anim.len(), 1);
+        match &anns[0] {
+            Annotation::Text { pos, text, color, size } => {
+                assert_eq!(*pos, (10.0, 20.0));
+                assert_eq!(text, "Updated");
+                assert_eq!(*color, 0xFF00_7AFF);
+                assert_eq!(*size, 32.0);
+            }
+            _ => panic!("expected text annotation"),
+        }
+
+        // Clearing an existing text annotation removes it cleanly.
+        commit_text_annotation(&mut anns, &mut anim, Some(0), (10.0, 20.0), "   \n", 0xFF00_7AFF, 32.0);
+        assert!(anns.is_empty());
+        assert!(anim.is_empty());
+
+        // Adding a new non-empty text annotation pushes a new entry.
+        commit_text_annotation(&mut anns, &mut anim, None, (50.0, 60.0), "Fresh", 0xFFFF_FFFF, 28.0);
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anim.len(), 1);
+    }
+
+    #[test]
+    fn instruction_tail_hit_test_and_drag_rules() {
+        let mut anns = vec![
+            Annotation::Instruction {
+                num: 1,
+                pos: (100.0, 100.0),
+                tail: None,
+                color: 0xFFFF_3B30,
+                comment: String::new(),
+            },
+            Annotation::Instruction {
+                num: 2,
+                pos: (200.0, 200.0),
+                tail: Some((300.0, 250.0)),
+                color: 0xFF00_7AFF,
+                comment: "Click here".into(),
+            },
+        ];
+
+        assert_eq!(hit_test_instruction_tail(&anns, 300, 250), Some(1));
+        assert_eq!(hit_test_instruction_tail(&anns, 310, 250), Some(1));
+        assert_eq!(hit_test_instruction_tail(&anns, 320, 250), None);
+        assert_eq!(hit_test_instruction_tail(&anns, 100, 100), None);
+
+        assert!(move_instruction_tail(&mut anns, 1, 360.0, 290.0, (400, 300)));
+        match &anns[1] {
+            Annotation::Instruction { pos, tail, .. } => {
+                assert_eq!(*pos, (200.0, 200.0));
+                assert_eq!(*tail, Some((360.0, 290.0)));
+            }
+            _ => panic!("expected instruction"),
+        }
+        assert!(!move_instruction_tail(&mut anns, 1, 360.0, 290.0, (400, 300)));
+
+        // Clamp to capture bounds.
+        assert!(move_instruction_tail(&mut anns, 1, 900.0, -50.0, (400, 300)));
+        match &anns[1] {
+            Annotation::Instruction { tail, .. } => assert_eq!(*tail, Some((400.0, 0.0))),
+            _ => panic!("expected instruction"),
+        }
+
+        // Pulling the arrow tip back onto the badge removes the arrow cleanly.
+        assert!(move_instruction_tail(&mut anns, 1, 205.0, 205.0, (400, 300)));
+        match &anns[1] {
+            Annotation::Instruction { tail, .. } => assert_eq!(*tail, None),
+            _ => panic!("expected instruction"),
+        }
+    }
+
+    #[test]
+    fn instruction_tail_handle_visibility_and_progression() {
+        let idle = instruction_tail_handle_style(Tool::Instruction, false, false, false)
+            .expect("visible when idle in Instruction tool");
+        let idle_sel = instruction_tail_handle_style(Tool::Select, false, false, false)
+            .expect("visible when idle in Select tool");
+        assert_eq!(idle, idle_sel);
+        let hover = instruction_tail_handle_style(Tool::Instruction, false, false, true)
+            .expect("visible on hover");
+        let drag = instruction_tail_handle_style(Tool::Instruction, false, true, false)
+            .expect("visible while dragging");
+        assert!(idle.radius < hover.radius && hover.radius < drag.radius);
+        assert_eq!(instruction_tail_handle_style(Tool::Arrow, false, false, false), None);
+        assert_eq!(instruction_tail_handle_style(Tool::Text, false, false, false), None);
+        assert_eq!(instruction_tail_handle_style(Tool::Instruction, true, false, false), None);
+    }
+
+    #[test]
+    fn adjusted_text_index_handles_empty_commit_removal() {
+        assert_eq!(adjusted_text_index_after_commit(Some(0), "", 1), Some(0));
+        assert_eq!(adjusted_text_index_after_commit(Some(0), "  \n", 0), None);
+        assert_eq!(adjusted_text_index_after_commit(Some(2), "", 1), Some(1));
+        assert_eq!(adjusted_text_index_after_commit(Some(0), "keep", 1), Some(1));
+        assert_eq!(adjusted_text_index_after_commit(None, "", 1), Some(1));
     }
 }

@@ -38,6 +38,31 @@ impl SaveFormat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SheetLayout {
+    Auto,
+    Vertical,
+    Horizontal,
+}
+
+impl SheetLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vertical" | "stack" => Self::Vertical,
+            "horizontal" | "row" => Self::Horizontal,
+            _ => Self::Auto,
+        }
+    }
+}
+
 pub const DEFAULT_TEXT_SIZE: u32 = 28;
 pub const MIN_TEXT_SIZE: u32 = 12;
 pub const MAX_TEXT_SIZE: u32 = 96;
@@ -60,6 +85,8 @@ pub struct Config {
     pub capture_cursor: bool,
     pub prioritize_screenshot: bool,
     pub last_sel: Option<RECT>,
+    pub auto_close_shot_set: bool,
+    pub sheet_layout: SheetLayout,
     pub save_format: SaveFormat,
     pub jpeg_quality: u8, // 1..=100
     pub save_dir: String,
@@ -186,6 +213,8 @@ impl Default for Config {
             keep_selection: false,
             capture_cursor: false,
             prioritize_screenshot: false,
+            auto_close_shot_set: false,
+            sheet_layout: SheetLayout::Auto,
             last_sel: None,
             save_format: SaveFormat::Png,
             jpeg_quality: 100,
@@ -277,6 +306,8 @@ pub fn load_config() -> Config {
                     "keep_selection" => cfg.keep_selection = parse_bool(v, false),
                     "capture_cursor" => cfg.capture_cursor = parse_bool(v, false),
                     "prioritize_screenshot" => cfg.prioritize_screenshot = parse_bool(v, false),
+                    "auto_close_shot_set" => cfg.auto_close_shot_set = parse_bool(v, false),
+                    "sheet_layout" => cfg.sheet_layout = SheetLayout::from_str(v),
                     "last_sel" => cfg.last_sel = parse_rect(v),
                     "save_format" => cfg.save_format = SaveFormat::from_str(v),
                     "jpeg_quality" => {
@@ -334,7 +365,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         None => String::new(),
     };
     let body = format!(
-        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\n",
+        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\n",
         cfg.hotkey_enabled,
         cfg.hotkey_mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
         cfg.hotkey_vk,
@@ -342,6 +373,8 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         cfg.keep_selection,
         cfg.capture_cursor,
         cfg.prioritize_screenshot,
+        cfg.auto_close_shot_set,
+        cfg.sheet_layout.as_str(),
         last_sel_line,
         cfg.save_format.as_str(),
         cfg.jpeg_quality.clamp(1, 100),
@@ -442,5 +475,17 @@ mod tests {
         let next = next_screenshot_name(&dir.to_string_lossy(), "png");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(next, "ss_3.png");
+    }
+
+    #[test]
+    fn sheet_layout_parses_variants_and_defaults_auto() {
+        assert_eq!(SheetLayout::from_str("auto"), SheetLayout::Auto);
+        assert_eq!(SheetLayout::from_str("vertical"), SheetLayout::Vertical);
+        assert_eq!(SheetLayout::from_str("STACK"), SheetLayout::Vertical);
+        assert_eq!(SheetLayout::from_str("horizontal"), SheetLayout::Horizontal);
+        assert_eq!(SheetLayout::from_str("row"), SheetLayout::Horizontal);
+        assert_eq!(SheetLayout::from_str("unknown"), SheetLayout::Auto);
+        assert!(!Config::default().auto_close_shot_set);
+        assert_eq!(Config::default().sheet_layout, SheetLayout::Auto);
     }
 }

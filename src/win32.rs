@@ -65,19 +65,30 @@ pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const TME_LEAVE: u32 = 0x0000_0002;
+#[repr(C)]
+pub struct TRACKMOUSEEVENT {
+    pub cbSize: u32,
+    pub dwFlags: u32,
+    pub hwndTrack: HWND,
+    pub dwHoverTime: u32,
+}
 pub const WM_USER: u32 = 0x0400;
 pub const WM_APP: u32 = 0x8000;
 
 pub const WM_TRAYICON: u32 = WM_APP + 1;
 pub const WM_APP_CAPTURE: u32 = WM_APP + 2;
 pub const WM_APP_CLOSE_OVERLAY: u32 = WM_APP + 3;
+pub const WM_APP_UPDATE: u32 = WM_APP + 4;
 
 // Window styles
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -236,9 +247,19 @@ pub const MOD_NOREPEAT: u32 = 0x4000;
 pub const CF_BITMAP: u32 = 2;
 pub const CF_DIB: u32 = 8;
 pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_HDROP: u32 = 15;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const GMEM_ZEROINIT: u32 = 0x0040;
 pub const GHND: u32 = GMEM_MOVEABLE | GMEM_ZEROINIT;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DROPFILES {
+    pub pFiles: u32,
+    pub pt: POINT,
+    pub fNC: BOOL,
+    pub fWide: BOOL,
+}
 
 // Shell tray icon
 pub const NIM_ADD: u32 = 0x0000_0000;
@@ -289,9 +310,15 @@ pub const TextRenderingHintAntiAliasGridFit: i32 = 3;
 #[allow(non_upper_case_globals)]
 pub const TextRenderingHintAntiAlias: i32 = 4;
 #[allow(non_upper_case_globals)]
+pub const InterpolationModeNearestNeighbor: i32 = 5;
+#[allow(non_upper_case_globals)]
 pub const InterpolationModeHighQualityBicubic: i32 = 7;
 #[allow(non_upper_case_globals)]
 pub const PixelOffsetModeHighQuality: i32 = 2;
+#[allow(non_upper_case_globals)]
+pub const PixelOffsetModeHalf: i32 = 4;
+#[allow(non_upper_case_globals)]
+pub const CombineModeIntersect: i32 = 1;
 #[allow(non_upper_case_globals)]
 pub const LineCapRound: i32 = 2;
 #[allow(non_upper_case_globals)]
@@ -696,6 +723,7 @@ extern "system" {
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    pub fn GetWindowRect(hwnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn GetWindowTextW(hwnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn SendMessageW(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
@@ -1038,6 +1066,8 @@ extern "system" {
     pub fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut GpGraphics) -> GpStatus;
     pub fn GdipGetImageGraphicsContext(image: *mut GpImage, graphics: *mut *mut GpGraphics) -> GpStatus;
     pub fn GdipDeleteGraphics(graphics: *mut GpGraphics) -> GpStatus;
+    pub fn GdipSaveGraphics(graphics: *mut GpGraphics, state: *mut u32) -> GpStatus;
+    pub fn GdipRestoreGraphics(graphics: *mut GpGraphics, state: u32) -> GpStatus;
     pub fn GdipSetSmoothingMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
     pub fn GdipSetTextRenderingHint(graphics: *mut GpGraphics, hint: i32) -> GpStatus;
     pub fn GdipSetInterpolationMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
@@ -1066,6 +1096,7 @@ extern "system" {
         scan0: *mut u8,
         bitmap: *mut *mut GpBitmap,
     ) -> GpStatus;
+    pub fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut GpBitmap) -> GpStatus;
     pub fn GdipDisposeImage(image: *mut GpImage) -> GpStatus;
     pub fn GdipSaveImageToFile(
         image: *mut GpImage,
@@ -1100,6 +1131,8 @@ extern "system" {
     pub fn GdipFillRectangle(graphics: *mut GpGraphics, brush: *mut GpBrush, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
     pub fn GdipDrawEllipse(graphics: *mut GpGraphics, pen: *mut GpPen, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
     pub fn GdipFillEllipse(graphics: *mut GpGraphics, brush: *mut GpBrush, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
+    pub fn GdipFillPolygon(graphics: *mut GpGraphics, brush: *mut GpBrush, points: *const PointF, count: i32, fillMode: i32) -> GpStatus;
+    pub fn GdipDrawPolygon(graphics: *mut GpGraphics, pen: *mut GpPen, points: *const PointF, count: i32) -> GpStatus;
     pub fn GdipNewPrivateFontCollection(fontCollection: *mut *mut GpFontCollection) -> GpStatus;
     pub fn GdipDeletePrivateFontCollection(fontCollection: *mut *mut GpFontCollection) -> GpStatus;
     pub fn GdipPrivateAddMemoryFont(fontCollection: *mut GpFontCollection, memory: *const c_void, length: i32) -> GpStatus;
@@ -1196,6 +1229,71 @@ extern "system" {
 #[link(name = "ole32")]
 extern "system" {
     pub fn CoTaskMemFree(pv: *mut c_void);
+}
+
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+pub const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+pub const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
+
+#[link(name = "winhttp")]
+extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: u32,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: u32,
+    ) -> *mut c_void;
+    pub fn WinHttpCloseHandle(hInternet: *mut c_void) -> BOOL;
+    pub fn WinHttpConnect(
+        hSession: *mut c_void,
+        pswzServerName: *const u16,
+        nServerPort: u16,
+        dwReserved: u32,
+    ) -> *mut c_void;
+    pub fn WinHttpOpenRequest(
+        hConnect: *mut c_void,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: u32,
+    ) -> *mut c_void;
+    pub fn WinHttpSetOption(
+        hInternet: *mut c_void,
+        dwOption: u32,
+        lpBuffer: *mut c_void,
+        dwBufferLength: u32,
+    ) -> BOOL;
+    pub fn WinHttpSendRequest(
+        hRequest: *mut c_void,
+        lpszHeaders: *const u16,
+        dwHeadersLength: u32,
+        lpOptional: *mut c_void,
+        dwOptionalLength: u32,
+        dwTotalLength: u32,
+        dwContext: usize,
+    ) -> BOOL;
+    pub fn WinHttpReceiveResponse(hRequest: *mut c_void, lpReserved: *mut c_void) -> BOOL;
+    pub fn WinHttpQueryHeaders(
+        hRequest: *mut c_void,
+        dwInfoLevel: u32,
+        pwszName: *const u16,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut u32,
+        lpdwIndex: *mut u32,
+    ) -> BOOL;
+    pub fn WinHttpQueryDataAvailable(hRequest: *mut c_void, lpdwNumberOfBytesAvailable: *mut u32) -> BOOL;
+    pub fn WinHttpReadData(
+        hRequest: *mut c_void,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: u32,
+        lpdwNumberOfBytesRead: *mut u32,
+    ) -> BOOL;
 }
 
 pub const DASH_STYLE_DASH: i32 = 1;
