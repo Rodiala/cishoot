@@ -780,8 +780,7 @@ pub fn compose_sheet_bgra(
 mod tests {
     use super::*;
 
-    #[test]
-    fn session_letters_monotonic_and_cleanup() {
+    fn ensure_gdiplus() {
         static GDI_INIT: std::sync::Once = std::sync::Once::new();
         GDI_INIT.call_once(|| unsafe {
             let input = GdiplusStartupInput {
@@ -793,6 +792,11 @@ mod tests {
             let mut token = 0usize;
             assert_eq!(GdiplusStartup(&mut token, &input, ptr::null_mut()), 0);
         });
+    }
+
+    #[test]
+    fn session_letters_monotonic_and_cleanup() {
+        ensure_gdiplus();
         let root = std::env::temp_dir().join(format!("cishot_test_sess_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut sess = Session::new_in(&root);
@@ -874,6 +878,7 @@ mod tests {
 
     #[test]
     fn detach_for_clipboard_preserves_copied_files_and_rotates_dir() {
+        ensure_gdiplus();
         let root = std::env::temp_dir().join(format!("cishot_detach_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut sess = Session::new_in(&root);

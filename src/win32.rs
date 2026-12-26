@@ -82,6 +82,8 @@ pub const WM_TRAYICON: u32 = WM_APP + 1;
 pub const WM_APP_CAPTURE: u32 = WM_APP + 2;
 pub const WM_APP_CLOSE_OVERLAY: u32 = WM_APP + 3;
 pub const WM_APP_UPDATE: u32 = WM_APP + 4;
+pub const WM_APP_FADE: u32 = WM_APP + 5;
+pub const WM_APP_TOAST_TICK: u32 = WM_APP + 6;
 
 // Window styles
 pub const WS_POPUP: u32 = 0x8000_0000;
@@ -106,6 +108,8 @@ pub const AC_SRC_OVER: u8 = 0x00;
 pub const AC_SRC_ALPHA: u8 = 0x01;
 pub const SPI_GETWORKAREA: u32 = 0x0030;
 pub const PM_REMOVE: u32 = 0x0001;
+pub const GWL_EXSTYLE: i32 = -20;
+pub const LWA_ALPHA: u32 = 0x0000_0002;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -787,7 +791,9 @@ extern "system" {
     pub fn SetWindowTextW(hwnd: HWND, lpString: *const u16) -> BOOL;
     pub fn MessageBoxW(hwnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     pub fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
+    pub fn GetWindowLongPtrW(hwnd: HWND, nIndex: i32) -> isize;
     pub fn SetWindowLongPtrW(hwnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    pub fn SetLayeredWindowAttributes(hwnd: HWND, crKey: COLORREF, bAlpha: u8, dwFlags: u32) -> BOOL;
     pub fn CallWindowProcW(lpPrevWndFunc: isize, hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn IsWindow(hwnd: HWND) -> BOOL;
     pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
@@ -1358,6 +1364,67 @@ extern "system" {
         pvAttribute: *const c_void,
         cbAttribute: u32,
     ) -> HRESULT;
+    pub fn DwmFlush() -> HRESULT;
+}
+
+pub struct VsyncTicker {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl VsyncTicker {
+    pub fn start(hwnd: HWND, msg: u32) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pending_bg = Arc::clone(&pending);
+
+        let _ = std::thread::Builder::new()
+            .name("cishot-vsync".into())
+            .spawn(move || {
+                let mut timer_active = false;
+                while !stop_bg.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    let hr = unsafe { DwmFlush() };
+                    // Fall back to 8ms sleeps when DWM composition is unavailable or returns immediately
+                    if hr != 0 || t0.elapsed() < Duration::from_millis(2) {
+                        if !timer_active {
+                            unsafe { timeBeginPeriod(1) };
+                            timer_active = true;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    if stop_bg.load(Ordering::Acquire) || unsafe { IsWindow(hwnd) } == 0 {
+                        break;
+                    }
+                    if !pending_bg.swap(true, Ordering::AcqRel)
+                        && unsafe { PostMessageW(hwnd, msg, 0, 0) } == 0
+                    {
+                        pending_bg.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                if timer_active {
+                    unsafe { timeEndPeriod(1) };
+                }
+            });
+
+        Self { stop, pending }
+    }
+
+    pub fn ack(&self) {
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for VsyncTicker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;

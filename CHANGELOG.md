@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.7
+- Add General and Shortcuts tabs in Preferences with a configurable global Multi-screenshot hotkey (off by default)
+- Add customizable Toolbar shortcuts for all 18 toolbar actions (empty by default except Copy Ctrl+C and Save Ctrl+S; Esc stays active as emergency close)
+- Open Preferences automatically once on first launch after a fresh install
+- Drive update toast and Preferences fade transitions with a DWM vsync ticker and cached toast surface
+- Set WS_EX_LAYERED upfront on Preferences, flush Installing state before fade-out, and fix GDI+ test init order
+- Clean up toolbar preview callout spacing and highlight repo link in social preview
+
 ## v0.2.6
 - Reopen Preferences automatically after an in-app update completes
 - Show the 5-second update success toast anchored over the Update button slot

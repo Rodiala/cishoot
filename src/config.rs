@@ -79,11 +79,228 @@ pub const DEFAULT_INSTRUCTION_SIZE: u32 = 40;
 pub const MIN_INSTRUCTION_SIZE: u32 = 24;
 pub const MAX_INSTRUCTION_SIZE: u32 = 72;
 
+const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hotkey {
+    pub mods: u32, // Win32 MOD_* without MOD_NOREPEAT
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub const fn new(mods: u32, vk: u32) -> Self {
+        Self { mods: mods & MOD_MASK, vk }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.vk > 0 && self.vk < 256
+    }
+
+    pub const fn matches(self, mods: u32, vk: u32) -> bool {
+        self.is_valid() && self.vk == vk && (self.mods & MOD_MASK) == (mods & MOD_MASK)
+    }
+
+    pub fn to_ini(self) -> String {
+        format!("{}:{}", self.mods & MOD_MASK, self.vk)
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (m, v) = s.split_once(':')?;
+        let mods = m.trim().parse::<u32>().ok()? & MOD_MASK;
+        let vk = v.trim().parse::<u32>().ok()?;
+        let hk = Self::new(mods, vk);
+        hk.is_valid().then_some(hk)
+    }
+}
+
+pub const TOOLBAR_ACTION_COUNT: usize = 18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolbarAction {
+    Copy,
+    Save,
+    AddToSet,
+    Close,
+    Pen,
+    Blur,
+    Instruction,
+    Line,
+    Arrow,
+    Rect,
+    Marker,
+    Text,
+    Color,
+    Undo,
+    TextDec,
+    TextInc,
+    BlurMosaic,
+    BlurSolid,
+}
+
+impl ToolbarAction {
+    pub const ALL: [Self; TOOLBAR_ACTION_COUNT] = [
+        Self::Copy,
+        Self::Save,
+        Self::AddToSet,
+        Self::Close,
+        Self::Pen,
+        Self::Blur,
+        Self::Instruction,
+        Self::Line,
+        Self::Arrow,
+        Self::Rect,
+        Self::Marker,
+        Self::Text,
+        Self::Color,
+        Self::Undo,
+        Self::TextDec,
+        Self::TextInc,
+        Self::BlurMosaic,
+        Self::BlurSolid,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Copy => 0,
+            Self::Save => 1,
+            Self::AddToSet => 2,
+            Self::Close => 3,
+            Self::Pen => 4,
+            Self::Blur => 5,
+            Self::Instruction => 6,
+            Self::Line => 7,
+            Self::Arrow => 8,
+            Self::Rect => 9,
+            Self::Marker => 10,
+            Self::Text => 11,
+            Self::Color => 12,
+            Self::Undo => 13,
+            Self::TextDec => 14,
+            Self::TextInc => 15,
+            Self::BlurMosaic => 16,
+            Self::BlurSolid => 17,
+        }
+    }
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Copy => "tb_copy",
+            Self::Save => "tb_save",
+            Self::AddToSet => "tb_add_to_set",
+            Self::Close => "tb_close",
+            Self::Pen => "tb_pen",
+            Self::Blur => "tb_blur",
+            Self::Instruction => "tb_instruction",
+            Self::Line => "tb_line",
+            Self::Arrow => "tb_arrow",
+            Self::Rect => "tb_rect",
+            Self::Marker => "tb_marker",
+            Self::Text => "tb_text",
+            Self::Color => "tb_color",
+            Self::Undo => "tb_undo",
+            Self::TextDec => "tb_size_dec",
+            Self::TextInc => "tb_size_inc",
+            Self::BlurMosaic => "tb_blur_mosaic",
+            Self::BlurSolid => "tb_blur_solid",
+        }
+    }
+
+    pub fn from_config_key(k: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.config_key() == k)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Save => "Save",
+            Self::AddToSet => "Add to set",
+            Self::Close => "Close",
+            Self::Pen => "Pen",
+            Self::Blur => "Blur",
+            Self::Instruction => "Instruction",
+            Self::Line => "Line",
+            Self::Arrow => "Arrow",
+            Self::Rect => "Rectangle",
+            Self::Marker => "Marker",
+            Self::Text => "Text",
+            Self::Color => "Color",
+            Self::Undo => "Undo",
+            Self::TextDec => "Size −",
+            Self::TextInc => "Size +",
+            Self::BlurMosaic => "Mosaic blur",
+            Self::BlurSolid => "Solid fill",
+        }
+    }
+
+    pub const fn default_hotkey(self) -> Option<Hotkey> {
+        match self {
+            Self::Copy => Some(Hotkey::new(MOD_CONTROL, VK_C as u32)),
+            Self::Save => Some(Hotkey::new(MOD_CONTROL, VK_S)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ToolbarShortcuts(pub [Option<Hotkey>; TOOLBAR_ACTION_COUNT]);
+
+impl Default for ToolbarShortcuts {
+    fn default() -> Self {
+        let mut slots = [None; TOOLBAR_ACTION_COUNT];
+        for action in ToolbarAction::ALL {
+            slots[action.index()] = action.default_hotkey();
+        }
+        Self(slots)
+    }
+}
+
+impl ToolbarShortcuts {
+    pub fn get(&self, action: ToolbarAction) -> Option<Hotkey> {
+        self.0[action.index()]
+    }
+
+    pub fn set(&mut self, action: ToolbarAction, hk: Option<Hotkey>) {
+        self.0[action.index()] = hk.filter(|h| h.is_valid());
+    }
+
+    pub fn clear_conflicts(&mut self, target: ToolbarAction, hk: Hotkey) -> Option<ToolbarAction> {
+        if !hk.is_valid() {
+            return None;
+        }
+        for action in ToolbarAction::ALL {
+            if action != target && self.0[action.index()].is_some_and(|cur| cur.matches(hk.mods, hk.vk)) {
+                self.0[action.index()] = None;
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    pub fn find_match(&self, mods: u32, vk: u32) -> Option<ToolbarAction> {
+        let m = mods & MOD_MASK;
+        ToolbarAction::ALL
+            .into_iter()
+            .find(|&a| self.0[a.index()].is_some_and(|hk| hk.matches(m, vk)))
+    }
+
+    pub fn reset_defaults(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_enabled: bool,
     pub hotkey_mods: u32, // Win32 MOD_* without MOD_NOREPEAT
     pub hotkey_vk: u32,
+    pub multi_hotkey_enabled: bool,
+    pub multi_hotkey_mods: u32,
+    pub multi_hotkey_vk: u32,
+    pub toolbar_shortcuts: ToolbarShortcuts,
     pub show_notifications: bool,
     pub keep_selection: bool,
     pub capture_cursor: bool,
@@ -215,6 +432,10 @@ impl Default for Config {
             hotkey_enabled: true,
             hotkey_mods: 0,
             hotkey_vk: VK_F1,
+            multi_hotkey_enabled: false,
+            multi_hotkey_mods: 0,
+            multi_hotkey_vk: 0,
+            toolbar_shortcuts: ToolbarShortcuts::default(),
             show_notifications: true,
             keep_selection: false,
             capture_cursor: false,
@@ -243,6 +464,10 @@ fn legacy_config_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("cishoot").join("config.ini"))
 }
 
+pub fn has_existing_config() -> bool {
+    config_path().is_some_and(|p| p.exists()) || legacy_config_path().is_some_and(|p| p.exists())
+}
+
 fn parse_bool(s: &str, default: bool) -> bool {
     match s.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => true,
@@ -266,102 +491,112 @@ fn parse_rect(s: &str) -> Option<RECT> {
     Some(RECT::new(l, t, r, b))
 }
 
-pub fn load_config() -> Config {
+fn parse_config_str(text: &str) -> Config {
     let mut cfg = Config::default();
-    let source = config_path()
-        .filter(|p| p.exists())
-        .or_else(legacy_config_path);
-    if let Some(p) = source {
-        if let Ok(text) = fs::read_to_string(p) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            // Legacy preset key compatibility
+            "hotkey" => match v {
+                "PrintScreen" => {
+                    cfg.hotkey_mods = 0;
+                    cfg.hotkey_vk = VK_SNAPSHOT;
                 }
-                let Some((k, v)) = line.split_once('=') else { continue };
-                let k = k.trim();
-                let v = v.trim();
-                match k {
-                    // Legacy preset key compatibility
-                    "hotkey" => match v {
-                        "PrintScreen" => {
-                            cfg.hotkey_mods = 0;
-                            cfg.hotkey_vk = VK_SNAPSHOT;
-                        }
-                        "Ctrl+Shift+S" => {
-                            cfg.hotkey_mods = MOD_CONTROL | MOD_SHIFT;
-                            cfg.hotkey_vk = VK_S;
-                        }
-                        _ => {
-                            cfg.hotkey_mods = 0;
-                            cfg.hotkey_vk = VK_F1;
-                        }
-                    },
-                    "hotkey_enabled" => cfg.hotkey_enabled = parse_bool(v, true),
-                    "hotkey_mods" => {
-                        if let Ok(m) = v.parse::<u32>() {
-                            cfg.hotkey_mods = m & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
-                        }
+                "Ctrl+Shift+S" => {
+                    cfg.hotkey_mods = MOD_CONTROL | MOD_SHIFT;
+                    cfg.hotkey_vk = VK_S;
+                }
+                _ => {
+                    cfg.hotkey_mods = 0;
+                    cfg.hotkey_vk = VK_F1;
+                }
+            },
+            "hotkey_enabled" => cfg.hotkey_enabled = parse_bool(v, true),
+            "hotkey_mods" => {
+                if let Ok(m) = v.parse::<u32>() {
+                    cfg.hotkey_mods = m & MOD_MASK;
+                }
+            }
+            "hotkey_vk" => {
+                if let Ok(vk) = v.parse::<u32>() {
+                    if vk > 0 && vk < 256 {
+                        cfg.hotkey_vk = vk;
                     }
-                    "hotkey_vk" => {
-                        if let Ok(vk) = v.parse::<u32>() {
-                            if vk > 0 && vk < 256 {
-                                cfg.hotkey_vk = vk;
-                            }
-                        }
+                }
+            }
+            "multi_hotkey_enabled" => cfg.multi_hotkey_enabled = parse_bool(v, false),
+            "multi_hotkey_mods" => {
+                if let Ok(m) = v.parse::<u32>() {
+                    cfg.multi_hotkey_mods = m & MOD_MASK;
+                }
+            }
+            "multi_hotkey_vk" => {
+                if let Ok(vk) = v.parse::<u32>() {
+                    if vk < 256 {
+                        cfg.multi_hotkey_vk = vk;
                     }
-                    "show_notifications" => cfg.show_notifications = parse_bool(v, true),
-                    "keep_selection" => cfg.keep_selection = parse_bool(v, false),
-                    "capture_cursor" => cfg.capture_cursor = parse_bool(v, false),
-                    "prioritize_screenshot" => cfg.prioritize_screenshot = parse_bool(v, false),
-                    "auto_close_shot_set" => cfg.auto_close_shot_set = parse_bool(v, false),
-                    "sheet_layout" => cfg.sheet_layout = SheetLayout::from_str(v),
-                    "last_sel" => cfg.last_sel = parse_rect(v),
-                    "save_format" => cfg.save_format = SaveFormat::from_str(v),
-                    "jpeg_quality" => {
-                        if let Ok(q) = v.parse::<u8>() {
-                            cfg.jpeg_quality = q.clamp(1, 100);
-                        }
-                    }
-                    "save_dir" => {
-                        if !v.is_empty() {
-                            cfg.save_dir = v.to_string();
-                        }
-                    }
-                    "draw_color" => {
-                        let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-                            u32::from_str_radix(hex, 16).ok()
-                        } else {
-                            v.parse::<u32>().ok()
-                        };
-                        if let Some(c) = parsed {
-                            cfg.draw_color = c | 0xFF00_0000;
-                        }
-                    }
-                    "text_size" => {
-                        if let Ok(sz) = v.parse::<u32>() {
-                            cfg.text_size = sz.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
-                        }
-                    }
-                    "stroke_size" => {
-                        if let Ok(sz) = v.parse::<u32>() {
-                            cfg.stroke_size = sz.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE);
-                        }
-                    }
-                    "marker_size" => {
-                        if let Ok(sz) = v.parse::<u32>() {
-                            cfg.marker_size = sz.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
-                        }
-                    }
-                    "instruction_size" => {
-                        if let Ok(sz) = v.parse::<u32>() {
-                            cfg.instruction_size = sz.clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE);
-                        }
-                    }
-                    "pending_update_from" if !v.is_empty() => {
-                        cfg.pending_update_from = Some(v.to_string());
-                    }
-                    _ => {}
+                }
+            }
+            "show_notifications" => cfg.show_notifications = parse_bool(v, true),
+            "keep_selection" => cfg.keep_selection = parse_bool(v, false),
+            "capture_cursor" => cfg.capture_cursor = parse_bool(v, false),
+            "prioritize_screenshot" => cfg.prioritize_screenshot = parse_bool(v, false),
+            "auto_close_shot_set" => cfg.auto_close_shot_set = parse_bool(v, false),
+            "sheet_layout" => cfg.sheet_layout = SheetLayout::from_str(v),
+            "last_sel" => cfg.last_sel = parse_rect(v),
+            "save_format" => cfg.save_format = SaveFormat::from_str(v),
+            "jpeg_quality" => {
+                if let Ok(q) = v.parse::<u8>() {
+                    cfg.jpeg_quality = q.clamp(1, 100);
+                }
+            }
+            "save_dir" => {
+                if !v.is_empty() {
+                    cfg.save_dir = v.to_string();
+                }
+            }
+            "draw_color" => {
+                let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    v.parse::<u32>().ok()
+                };
+                if let Some(c) = parsed {
+                    cfg.draw_color = c | 0xFF00_0000;
+                }
+            }
+            "text_size" => {
+                if let Ok(sz) = v.parse::<u32>() {
+                    cfg.text_size = sz.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
+                }
+            }
+            "stroke_size" => {
+                if let Ok(sz) = v.parse::<u32>() {
+                    cfg.stroke_size = sz.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE);
+                }
+            }
+            "marker_size" => {
+                if let Ok(sz) = v.parse::<u32>() {
+                    cfg.marker_size = sz.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
+                }
+            }
+            "instruction_size" => {
+                if let Ok(sz) = v.parse::<u32>() {
+                    cfg.instruction_size = sz.clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE);
+                }
+            }
+            "pending_update_from" if !v.is_empty() => {
+                cfg.pending_update_from = Some(v.to_string());
+            }
+            other => {
+                if let Some(action) = ToolbarAction::from_config_key(other) {
+                    cfg.toolbar_shortcuts.set(action, Hotkey::from_ini(v));
                 }
             }
         }
@@ -369,13 +604,7 @@ pub fn load_config() -> Config {
     cfg
 }
 
-pub fn save_config(cfg: &Config) -> Result<(), String> {
-    let Some(p) = config_path() else {
-        return Err("APPDATA path unavailable".into());
-    };
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {}", e))?;
-    }
+fn serialize_config(cfg: &Config) -> String {
     let last_sel_line = match cfg.last_sel {
         Some(r) => format!("last_sel={},{},{},{}\n", r.left, r.top, r.right, r.bottom),
         None => String::new(),
@@ -384,11 +613,23 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         Some(v) => format!("pending_update_from={}\n", v),
         None => String::new(),
     };
-    let body = format!(
-        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\ninstruction_size={}\n{}",
+    let mut tb_lines = String::new();
+    for action in ToolbarAction::ALL {
+        let val = cfg
+            .toolbar_shortcuts
+            .get(action)
+            .map(Hotkey::to_ini)
+            .unwrap_or_default();
+        tb_lines.push_str(&format!("{}={}\n", action.config_key(), val));
+    }
+    format!(
+        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nmulti_hotkey_enabled={}\nmulti_hotkey_mods={}\nmulti_hotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\ninstruction_size={}\n{}{}",
         cfg.hotkey_enabled,
-        cfg.hotkey_mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
+        cfg.hotkey_mods & MOD_MASK,
         cfg.hotkey_vk,
+        cfg.multi_hotkey_enabled,
+        cfg.multi_hotkey_mods & MOD_MASK,
+        cfg.multi_hotkey_vk,
         cfg.show_notifications,
         cfg.keep_selection,
         cfg.capture_cursor,
@@ -405,7 +646,30 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         cfg.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
         cfg.instruction_size.clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE),
         pending_update_line,
-    );
+        tb_lines,
+    )
+}
+
+pub fn load_config() -> Config {
+    let source = config_path()
+        .filter(|p| p.exists())
+        .or_else(legacy_config_path);
+    if let Some(p) = source {
+        if let Ok(text) = fs::read_to_string(p) {
+            return parse_config_str(&text);
+        }
+    }
+    Config::default()
+}
+
+pub fn save_config(cfg: &Config) -> Result<(), String> {
+    let Some(p) = config_path() else {
+        return Err("APPDATA path unavailable".into());
+    };
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {}", e))?;
+    }
+    let body = serialize_config(cfg);
     fs::write(p, body).map_err(|e| format!("write config failed: {}", e))
 }
 
@@ -425,6 +689,10 @@ pub fn vk_to_name(vk: u32) -> String {
         0x23 => return "End".into(),
         0x21 => return "PgUp".into(),
         0x22 => return "PgDn".into(),
+        0xBB => return "+".into(),
+        0xBD => return "−".into(),
+        0x6B => return "Num+".into(),
+        0x6D => return "Num−".into(),
         _ => {}
     }
     unsafe {
@@ -444,7 +712,10 @@ pub fn vk_to_name(vk: u32) -> String {
     format!("VK_0x{:02X}", vk)
 }
 
-pub fn format_hotkey(mods: u32, vk: u32) -> String {
+pub fn hotkey_parts(mods: u32, vk: u32) -> Vec<String> {
+    if vk == 0 || vk >= 256 {
+        return Vec::new();
+    }
     let mut parts = Vec::new();
     if (mods & MOD_CONTROL) != 0 {
         parts.push("Ctrl".to_string());
@@ -459,7 +730,11 @@ pub fn format_hotkey(mods: u32, vk: u32) -> String {
         parts.push("Win".to_string());
     }
     parts.push(vk_to_name(vk));
-    parts.join(" + ")
+    parts
+}
+
+pub fn format_hotkey(mods: u32, vk: u32) -> String {
+    hotkey_parts(mods, vk).join(" + ")
 }
 
 #[cfg(test)]
@@ -509,5 +784,48 @@ mod tests {
         assert_eq!(SheetLayout::from_str("unknown"), SheetLayout::Auto);
         assert!(!Config::default().auto_close_shot_set);
         assert_eq!(Config::default().sheet_layout, SheetLayout::Auto);
+    }
+
+    #[test]
+    fn toolbar_shortcuts_default_only_copy_and_save_and_roundtrip() {
+        let cfg = Config::default();
+        assert!(!cfg.multi_hotkey_enabled);
+        assert_eq!(cfg.multi_hotkey_vk, 0);
+        for action in ToolbarAction::ALL {
+            match action {
+                ToolbarAction::Copy => {
+                    assert_eq!(cfg.toolbar_shortcuts.get(action), Some(Hotkey::new(MOD_CONTROL, VK_C as u32)));
+                }
+                ToolbarAction::Save => {
+                    assert_eq!(cfg.toolbar_shortcuts.get(action), Some(Hotkey::new(MOD_CONTROL, VK_S)));
+                }
+                _ => {
+                    assert_eq!(cfg.toolbar_shortcuts.get(action), None, "{:?} must default empty", action);
+                }
+            }
+        }
+
+        let mut custom = cfg.clone();
+        custom.multi_hotkey_enabled = true;
+        custom.multi_hotkey_mods = MOD_CONTROL | MOD_SHIFT;
+        custom.multi_hotkey_vk = 'M' as u32;
+        custom.toolbar_shortcuts.set(ToolbarAction::Copy, None);
+        custom.toolbar_shortcuts.set(ToolbarAction::AddToSet, Some(Hotkey::new(MOD_CONTROL, 'D' as u32)));
+        let displaced = custom.toolbar_shortcuts.clear_conflicts(ToolbarAction::Pen, Hotkey::new(MOD_CONTROL, 'D' as u32));
+        assert_eq!(displaced, Some(ToolbarAction::AddToSet));
+        custom.toolbar_shortcuts.set(ToolbarAction::Pen, Some(Hotkey::new(MOD_CONTROL, 'D' as u32)));
+
+        let saved = serialize_config(&custom);
+        let parsed = parse_config_str(&saved);
+        assert!(parsed.multi_hotkey_enabled);
+        assert_eq!(parsed.multi_hotkey_mods, MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(parsed.multi_hotkey_vk, 'M' as u32);
+        assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::Copy), None);
+        assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::Save), Some(Hotkey::new(MOD_CONTROL, VK_S)));
+        assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::AddToSet), None);
+        assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::Pen), Some(Hotkey::new(MOD_CONTROL, 'D' as u32)));
+        assert_eq!(parsed.toolbar_shortcuts.find_match(MOD_CONTROL, 'D' as u32), Some(ToolbarAction::Pen));
+        assert_eq!(hotkey_parts(0, 0), Vec::<String>::new());
+        assert_eq!(format_hotkey(MOD_CONTROL, 0), "");
     }
 }

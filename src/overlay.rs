@@ -13,9 +13,10 @@ use crate::capture::{
 };
 use crate::clipboard::copy_bgra_reliable;
 use crate::config::{
-    SaveFormat, DEFAULT_INSTRUCTION_SIZE, DEFAULT_MARKER_SIZE, DEFAULT_TEXT_SIZE,
-    MAX_INSTRUCTION_SIZE, MAX_MARKER_SIZE, MAX_STROKE_SIZE, MAX_TEXT_SIZE, MIN_INSTRUCTION_SIZE,
-    MIN_MARKER_SIZE, MIN_STROKE_SIZE, MIN_TEXT_SIZE,
+    hotkey_parts, SaveFormat, ToolbarAction, ToolbarShortcuts, DEFAULT_INSTRUCTION_SIZE,
+    DEFAULT_MARKER_SIZE, DEFAULT_TEXT_SIZE, MAX_INSTRUCTION_SIZE, MAX_MARKER_SIZE,
+    MAX_STROKE_SIZE, MAX_TEXT_SIZE, MIN_INSTRUCTION_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE,
+    MIN_TEXT_SIZE,
 };
 use crate::win32::*;
 
@@ -40,6 +41,8 @@ pub struct CaptureOptions {
     pub marker_size: u32,
     pub instruction_size: u32,
     pub set_count: usize,
+    pub multi_mode: bool,
+    pub toolbar_shortcuts: ToolbarShortcuts,
     pub on_selection_saved: fn(RECT),
     pub on_color_changed: fn(u32),
     pub on_text_size_changed: fn(u32),
@@ -86,11 +89,58 @@ enum TooltipSide {
     Side,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct TooltipSpec {
     pub(crate) label: &'static str,
-    pub(crate) keys: &'static [&'static str],
+    pub(crate) keys: Vec<String>,
     pub(crate) swatch: Option<u32>,
+}
+
+fn button_kind_for_action(action: ToolbarAction) -> ButtonKind {
+    match action {
+        ToolbarAction::Copy => ButtonKind::Copy,
+        ToolbarAction::Save => ButtonKind::Save,
+        ToolbarAction::AddToSet => ButtonKind::AddToSet,
+        ToolbarAction::Close => ButtonKind::Close,
+        ToolbarAction::Pen => ButtonKind::Tool(Tool::Pen),
+        ToolbarAction::Blur => ButtonKind::Tool(Tool::Blur),
+        ToolbarAction::Instruction => ButtonKind::Tool(Tool::Instruction),
+        ToolbarAction::Line => ButtonKind::Tool(Tool::Line),
+        ToolbarAction::Arrow => ButtonKind::Tool(Tool::Arrow),
+        ToolbarAction::Rect => ButtonKind::Tool(Tool::Rect),
+        ToolbarAction::Marker => ButtonKind::Tool(Tool::Marker),
+        ToolbarAction::Text => ButtonKind::Tool(Tool::Text),
+        ToolbarAction::Color => ButtonKind::Color,
+        ToolbarAction::Undo => ButtonKind::Undo,
+        ToolbarAction::TextDec => ButtonKind::TextDec,
+        ToolbarAction::TextInc => ButtonKind::TextInc,
+        ToolbarAction::BlurMosaic => ButtonKind::BlurMosaic,
+        ToolbarAction::BlurSolid => ButtonKind::BlurSolid,
+    }
+}
+
+fn toolbar_action_for_button(kind: ButtonKind) -> Option<ToolbarAction> {
+    match kind {
+        ButtonKind::Copy => Some(ToolbarAction::Copy),
+        ButtonKind::Save => Some(ToolbarAction::Save),
+        ButtonKind::AddToSet => Some(ToolbarAction::AddToSet),
+        ButtonKind::Close => Some(ToolbarAction::Close),
+        ButtonKind::Tool(Tool::Pen) => Some(ToolbarAction::Pen),
+        ButtonKind::Tool(Tool::Blur) => Some(ToolbarAction::Blur),
+        ButtonKind::Tool(Tool::Instruction) => Some(ToolbarAction::Instruction),
+        ButtonKind::Tool(Tool::Line) => Some(ToolbarAction::Line),
+        ButtonKind::Tool(Tool::Arrow) => Some(ToolbarAction::Arrow),
+        ButtonKind::Tool(Tool::Rect) => Some(ToolbarAction::Rect),
+        ButtonKind::Tool(Tool::Marker) => Some(ToolbarAction::Marker),
+        ButtonKind::Tool(Tool::Text) => Some(ToolbarAction::Text),
+        ButtonKind::Color => Some(ToolbarAction::Color),
+        ButtonKind::Undo => Some(ToolbarAction::Undo),
+        ButtonKind::TextDec => Some(ToolbarAction::TextDec),
+        ButtonKind::TextInc => Some(ToolbarAction::TextInc),
+        ButtonKind::BlurMosaic => Some(ToolbarAction::BlurMosaic),
+        ButtonKind::BlurSolid => Some(ToolbarAction::BlurSolid),
+        ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => None,
+    }
 }
 
 const TT_HEIGHT: i32 = 42;
@@ -247,6 +297,8 @@ struct OverlayState {
     _jpeg_quality: u8,
     save_dir: String,
     set_count: usize,
+    multi_mode: bool,
+    toolbar_shortcuts: ToolbarShortcuts,
     on_selection_saved: fn(RECT),
     on_color_changed: fn(u32),
     on_text_size_changed: fn(u32),
@@ -459,6 +511,8 @@ pub fn start_capture_overlay(
                 _jpeg_quality: opts.jpeg_quality,
                 save_dir: opts.save_dir,
                 set_count: opts.set_count,
+                multi_mode: opts.multi_mode,
+                toolbar_shortcuts: opts.toolbar_shortcuts,
                 on_selection_saved: opts.on_selection_saved,
                 on_color_changed: opts.on_color_changed,
                 on_text_size_changed: opts.on_text_size_changed,
@@ -667,31 +721,37 @@ fn ui_bounds(st: &OverlayState) -> Option<RECT> {
     Some(clamp_rect(b, st.capture.width, st.capture.height))
 }
 
-fn tooltip_spec_for_button(kind: ButtonKind, cur_color: u32) -> Option<TooltipSpec> {
-    let spec = |label: &'static str, keys: &'static [&'static str]| {
-        Some(TooltipSpec { label, keys, swatch: None })
+fn tooltip_spec_for_button(
+    kind: ButtonKind,
+    cur_color: u32,
+    shortcuts: &ToolbarShortcuts,
+) -> Option<TooltipSpec> {
+    let keys = toolbar_action_for_button(kind)
+        .and_then(|a| shortcuts.get(a))
+        .map(|hk| hotkey_parts(hk.mods, hk.vk))
+        .unwrap_or_default();
+    let label = match kind {
+        ButtonKind::Copy => "Copy",
+        ButtonKind::Save => "Save",
+        ButtonKind::AddToSet => "Add to set · multi",
+        ButtonKind::Close => "Close",
+        ButtonKind::Tool(Tool::Pen) => "Pen",
+        ButtonKind::Tool(Tool::Blur) => "Blur",
+        ButtonKind::Tool(Tool::Instruction) => "Instruction",
+        ButtonKind::Tool(Tool::Line) => "Line",
+        ButtonKind::Tool(Tool::Arrow) => "Arrow",
+        ButtonKind::Tool(Tool::Rect) => "Rectangle",
+        ButtonKind::Tool(Tool::Marker) => "Marker",
+        ButtonKind::Tool(Tool::Text) => "Text",
+        ButtonKind::Color => return Some(TooltipSpec { label: "Color", keys, swatch: Some(cur_color) }),
+        ButtonKind::Undo => "Undo",
+        ButtonKind::TextDec => "Decrease size",
+        ButtonKind::TextInc => "Increase size",
+        ButtonKind::BlurMosaic => "Mosaic blur",
+        ButtonKind::BlurSolid => "Solid fill",
+        ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => return None,
     };
-    match kind {
-        ButtonKind::Copy => spec("Copy", &["Ctrl", "C"]),
-        ButtonKind::Save => spec("Save", &["Ctrl", "S"]),
-        ButtonKind::AddToSet => spec("Add to set · multi", &[]),
-        ButtonKind::Close => spec("Close", &["Esc"]),
-        ButtonKind::Tool(Tool::Pen) => spec("Pen", &[]),
-        ButtonKind::Tool(Tool::Blur) => spec("Blur", &[]),
-        ButtonKind::Tool(Tool::Instruction) => spec("Instruction", &[]),
-        ButtonKind::Tool(Tool::Line) => spec("Line", &[]),
-        ButtonKind::Tool(Tool::Arrow) => spec("Arrow", &[]),
-        ButtonKind::Tool(Tool::Rect) => spec("Rectangle", &[]),
-        ButtonKind::Tool(Tool::Marker) => spec("Marker", &[]),
-        ButtonKind::Tool(Tool::Text) => spec("Text", &[]),
-        ButtonKind::Color => Some(TooltipSpec { label: "Color", keys: &[], swatch: Some(cur_color) }),
-        ButtonKind::Undo => spec("Undo", &["Ctrl", "Z"]),
-        ButtonKind::TextDec => spec("Decrease size", &["Ctrl", "−"]),
-        ButtonKind::TextInc => spec("Increase size", &["Ctrl", "+"]),
-        ButtonKind::BlurMosaic => spec("Mosaic blur", &[]),
-        ButtonKind::BlurSolid => spec("Solid fill", &[]),
-        ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => None,
-    }
+    Some(TooltipSpec { label, keys, swatch: None })
 }
 
 fn tooltip_side_for_button(kind: ButtonKind) -> TooltipSide {
@@ -795,7 +855,7 @@ pub(crate) unsafe fn measure_tooltip_on_graphics(
     label_font: *mut GpFont,
     key_font: *mut GpFont,
     fmt: *mut GpStringFormat,
-    spec: TooltipSpec,
+    spec: &TooltipSpec,
     hint: i32,
 ) -> (i32, i32) {
     let mut w = TT_PAD_X * 2;
@@ -822,7 +882,7 @@ unsafe fn measure_tooltip_size(
     label_font: *mut GpFont,
     key_font: *mut GpFont,
     fmt: *mut GpStringFormat,
-    spec: TooltipSpec,
+    spec: &TooltipSpec,
 ) -> (i32, i32) {
     let mut g: *mut GpGraphics = ptr::null_mut();
     if !label_font.is_null() && !fmt.is_null() && dc != 0 && GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
@@ -863,7 +923,7 @@ unsafe fn update_tooltip(st: &mut OverlayState) {
                     let swatch = *PALETTE.get(ci)?;
                     let anchor = RECT::new(sw.left, cp_rect.top, sw.right, cp_rect.bottom);
                     Some((
-                        TooltipSpec { label: name, keys: &[], swatch: Some(swatch) },
+                        TooltipSpec { label: name, keys: Vec::new(), swatch: Some(swatch) },
                         anchor,
                         TooltipSide::Below,
                         None,
@@ -875,7 +935,7 @@ unsafe fn update_tooltip(st: &mut OverlayState) {
             }
         } else if let Some(bi) = st.hover_btn {
             st.buttons.get(bi).and_then(|btn| {
-                let spec = tooltip_spec_for_button(btn.kind, current_color(st))?;
+                let spec = tooltip_spec_for_button(btn.kind, current_color(st), &st.toolbar_shortcuts)?;
                 let side = tooltip_side_for_button(btn.kind);
                 let avoid = if st.color_picker_open || st.color_picker_anim > 0.01 {
                     color_picker_rects(st).map(|(cp, _)| cp)
@@ -894,7 +954,7 @@ unsafe fn update_tooltip(st: &mut OverlayState) {
             st.tooltip_font,
             st.tooltip_key_font,
             st.tooltip_fmt,
-            spec,
+            &spec,
         );
         st.tooltip_rect = compute_tooltip_rect(anchor, side, (tw, th), sel, mon, avoid, gap);
         st.tooltip_spec = Some(spec);
@@ -2303,7 +2363,7 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
 
         draw_toolbars(g, st);
 
-        if let Some(spec) = st.tooltip_spec {
+        if let Some(spec) = &st.tooltip_spec {
             if st.tooltip_anim > 0.01 {
                 let ta = ease_out_cubic(st.tooltip_anim) * ease_out_cubic(st.ui_reveal).max(0.15);
                 let slide = ((1.0 - ease_out_cubic(st.tooltip_anim)) * 4.0).round() as i32;
@@ -2357,7 +2417,7 @@ pub(crate) unsafe fn draw_tooltip_pill(
     g: *mut GpGraphics,
     fonts: TooltipFonts,
     bounds: RECT,
-    spec: TooltipSpec,
+    spec: &TooltipSpec,
     alpha: f32,
     hint: i32,
 ) {
@@ -2892,16 +2952,22 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
             continue;
         }
 
+        let multi_hint = btn.kind == ButtonKind::AddToSet && st.multi_mode;
         if active {
             let act_rc = RectF::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0);
             fill_round(g, act_rc.x, act_rc.y, act_rc.width, act_rc.height, 5.0, with_alpha(0x00_D0E4F7, reveal));
+            stroke_round(g, act_rc, 5.0, with_alpha(0x00_3B82F6, reveal), 1.0);
+        } else if multi_hint {
+            let act_rc = RectF::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0);
+            let bg = lerp_color(0x00_DBEAFE, 0x00_BFDBFE, h_amt);
+            fill_round(g, act_rc.x, act_rc.y, act_rc.width, act_rc.height, 5.0, with_alpha(bg, reveal));
             stroke_round(g, act_rc, 5.0, with_alpha(0x00_3B82F6, reveal), 1.0);
         } else if h_amt > 0.01 && !disabled {
             let hbase = if btn.kind == ButtonKind::Close { 0x00_FEE2E2 } else { 0x00_DCDCDC };
             fill_round(g, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 5.0, with_alpha(hbase, h_amt * reveal));
         }
 
-        let base_icon = if active {
+        let base_icon = if active || multi_hint {
             0xFF_1D4ED8
         } else if disabled {
             0xFF_A3A3A3
@@ -3394,49 +3460,41 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 return 0;
             }
+            let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+            let win = (GetKeyState(VK_LWIN) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RWIN) as u16 & 0x8000) != 0;
+            let mut mods = 0u32;
+            if ctrl { mods |= MOD_CONTROL; }
+            if alt { mods |= MOD_ALT; }
+            if shift { mods |= MOD_SHIFT; }
+            if win { mods |= MOD_WIN; }
+
+            let vk = wparam as u32;
+            let matched_action = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().and_then(|st| st.toolbar_shortcuts.find_match(mods, vk)))
+            });
+            if let Some(action) = matched_action {
+                handle_button_click(button_kind_for_action(action));
+                return 0;
+            }
             if wparam == VK_ESCAPE {
                 close_overlay();
                 return 0;
             }
             if wparam == VK_RETURN {
-                do_copy();
-                return 0;
-            }
-            if ctrl && (wparam == VK_OEM_PLUS || wparam == VK_ADD) {
-                let dirty = STATE.with(|s| {
-                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-                    let st = borrow.as_mut()?;
-                    if active_size_info(st).is_some() {
-                        adjust_active_size(st, 1);
-                        st.dirty_pending = false;
-                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
-                    }
-                    None
+                let multi = STATE.with(|s| {
+                    s.try_borrow().ok().and_then(|b| b.as_ref().map(|st| st.multi_mode)).unwrap_or(false)
                 });
-                if let Some((h, r)) = dirty {
-                    InvalidateRect(h, &r, 0);
-                    UpdateWindow(h);
+                if multi {
+                    do_add_to_set();
+                } else {
+                    do_copy();
                 }
                 return 0;
             }
-            if ctrl && (wparam == VK_OEM_MINUS || wparam == VK_SUBTRACT) {
-                let dirty = STATE.with(|s| {
-                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-                    let st = borrow.as_mut()?;
-                    if active_size_info(st).is_some() {
-                        adjust_active_size(st, -1);
-                        st.dirty_pending = false;
-                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
-                    }
-                    None
-                });
-                if let Some((h, r)) = dirty {
-                    InvalidateRect(h, &r, 0);
-                    UpdateWindow(h);
-                }
-                return 0;
-            }
-            if ctrl && wparam == ('A' as usize) {
+            if ctrl && !alt && !shift && !win && wparam == ('A' as usize) {
                 let (release, dirty_hwnd) = STATE.with(|s| {
                     let Ok(mut borrow) = s.try_borrow_mut() else { return (false, None) };
                     let Some(st) = borrow.as_mut() else { return (false, None) };
@@ -3458,41 +3516,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 if let Some(h) = dirty_hwnd {
                     InvalidateRect(h, ptr::null(), 0);
-                    UpdateWindow(h);
-                }
-                return 0;
-            }
-            if ctrl && wparam == VK_C {
-                do_copy();
-                return 0;
-            }
-            if ctrl && wparam == (VK_S as usize) {
-                do_save();
-                return 0;
-            }
-            if ctrl && wparam == VK_Z {
-                let (release, dirty) = STATE.with(|s| {
-                    let Ok(mut borrow) = s.try_borrow_mut() else { return (false, None) };
-                    let Some(st) = borrow.as_mut() else { return (false, None) };
-                    let was_dragging = st.drag != DragMode::None;
-                    st.drag = DragMode::None;
-                    st.active_ann = None;
-                    st.annotations.pop();
-                    st.ann_anim.pop();
-                    st.hover_text = None;
-                    st.drag_text_idx = None;
-                    st.hover_instruction = None;
-                    st.hover_instruction_tail = None;
-                    st.drag_instruction_idx = None;
-                    queue_dirty_ui(st);
-                    st.dirty_pending = false;
-                    (was_dragging, st.dirty_rect.take().map(|r| (st.hwnd, r)))
-                });
-                if release {
-                    ReleaseCapture();
-                }
-                if let Some((h, r)) = dirty {
-                    InvalidateRect(h, &r, 0);
                     UpdateWindow(h);
                 }
                 return 0;
@@ -4253,8 +4276,8 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                     },
                     Annotation::Instruction {
                         num: 1,
-                        pos: (302.0, 314.0),
-                        tail: Some((346.0, 276.0)),
+                        pos: (338.0, 310.0),
+                        tail: Some((372.0, 282.0)),
                         color: 0xFFFF_3B30,
                         comment: "Hidden key".into(),
                         size: DEFAULT_INSTRUCTION_SIZE as f32,
@@ -4328,6 +4351,8 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 _jpeg_quality: 100,
                 save_dir: String::new(),
                 set_count: 0,
+                multi_mode: false,
+                toolbar_shortcuts: ToolbarShortcuts::default(),
                 on_selection_saved: noop_rect,
                 on_color_changed: noop_u32,
                 on_text_size_changed: noop_u32,
@@ -4360,13 +4385,17 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
             draw_toolbars(g, &st);
 
             if let Some(save_btn) = st.buttons.iter().find(|b| b.kind == ButtonKind::Save) {
-                let spec = TooltipSpec { label: "Save", keys: &["Ctrl", "S"], swatch: None };
+                let spec = TooltipSpec {
+                    label: "Save",
+                    keys: vec!["Ctrl".into(), "S".into()],
+                    swatch: None,
+                };
                 let (tw, th) = measure_tooltip_on_graphics(
                     g,
                     st.tooltip_font,
                     st.tooltip_key_font,
                     st.tooltip_fmt,
-                    spec,
+                    &spec,
                     TextRenderingHintAntiAliasGridFit,
                 );
                 let mon = RECT::new(0, 0, pw, ph);
@@ -4375,7 +4404,7 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                     g,
                     TooltipFonts { label: st.tooltip_font, key: st.tooltip_key_font, fmt: st.tooltip_fmt },
                     tt_rect,
-                    spec,
+                    &spec,
                     1.0,
                     TextRenderingHintAntiAliasGridFit,
                 );
@@ -4520,33 +4549,50 @@ mod tests {
     #[test]
     fn tooltip_specs_cover_buttons_and_palette() {
         assert_eq!(PALETTE_NAMES.len(), PALETTE.len());
-        let check = |kind, label, keys: &[&str]| {
-            let s = tooltip_spec_for_button(kind, 0xFFFF_3B30).unwrap();
+        let defaults = ToolbarShortcuts::default();
+        let check = |sc: &ToolbarShortcuts, kind, label, keys: &[&str]| {
+            let s = tooltip_spec_for_button(kind, 0xFFFF_3B30, sc).unwrap();
             assert_eq!(s.label, label);
-            assert_eq!(s.keys, keys);
+            let want: Vec<String> = keys.iter().map(|v| (*v).to_string()).collect();
+            assert_eq!(s.keys, want);
         };
-        check(ButtonKind::Copy, "Copy", &["Ctrl", "C"]);
-        check(ButtonKind::Save, "Save", &["Ctrl", "S"]);
-        check(ButtonKind::AddToSet, "Add to set · multi", &[]);
-        check(ButtonKind::Close, "Close", &["Esc"]);
-        check(ButtonKind::Undo, "Undo", &["Ctrl", "Z"]);
-        check(ButtonKind::TextDec, "Decrease size", &["Ctrl", "−"]);
-        check(ButtonKind::TextInc, "Increase size", &["Ctrl", "+"]);
-        check(ButtonKind::Tool(Tool::Pen), "Pen", &[]);
-        check(ButtonKind::Tool(Tool::Blur), "Blur", &[]);
-        check(ButtonKind::Tool(Tool::Instruction), "Instruction", &[]);
-        check(ButtonKind::Tool(Tool::Line), "Line", &[]);
-        check(ButtonKind::Tool(Tool::Arrow), "Arrow", &[]);
-        check(ButtonKind::Tool(Tool::Rect), "Rectangle", &[]);
-        check(ButtonKind::Tool(Tool::Marker), "Marker", &[]);
-        check(ButtonKind::Tool(Tool::Text), "Text", &[]);
-        check(ButtonKind::BlurMosaic, "Mosaic blur", &[]);
-        check(ButtonKind::BlurSolid, "Solid fill", &[]);
-        let color_s = tooltip_spec_for_button(ButtonKind::Color, 0xFFFF_3B30).unwrap();
+        check(&defaults, ButtonKind::Copy, "Copy", &["Ctrl", "C"]);
+        check(&defaults, ButtonKind::Save, "Save", &["Ctrl", "S"]);
+        check(&defaults, ButtonKind::AddToSet, "Add to set · multi", &[]);
+        check(&defaults, ButtonKind::Close, "Close", &[]);
+        check(&defaults, ButtonKind::Undo, "Undo", &[]);
+        check(&defaults, ButtonKind::TextDec, "Decrease size", &[]);
+        check(&defaults, ButtonKind::TextInc, "Increase size", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Pen), "Pen", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Blur), "Blur", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Instruction), "Instruction", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Line), "Line", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Arrow), "Arrow", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Rect), "Rectangle", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Marker), "Marker", &[]);
+        check(&defaults, ButtonKind::Tool(Tool::Text), "Text", &[]);
+        check(&defaults, ButtonKind::BlurMosaic, "Mosaic blur", &[]);
+        check(&defaults, ButtonKind::BlurSolid, "Solid fill", &[]);
+        let color_s = tooltip_spec_for_button(ButtonKind::Color, 0xFFFF_3B30, &defaults).unwrap();
         assert_eq!(color_s.label, "Color");
         assert_eq!(color_s.swatch, Some(0xFFFF_3B30));
-        assert_eq!(tooltip_spec_for_button(ButtonKind::TextReadout, 0), None);
-        assert_eq!(tooltip_spec_for_button(ButtonKind::Tool(Tool::Select), 0), None);
+        assert!(color_s.keys.is_empty());
+        assert_eq!(tooltip_spec_for_button(ButtonKind::TextReadout, 0, &defaults), None);
+        assert_eq!(tooltip_spec_for_button(ButtonKind::Tool(Tool::Select), 0, &defaults), None);
+
+        let mut custom = defaults;
+        custom.set(ToolbarAction::AddToSet, Some(crate::config::Hotkey::new(MOD_CONTROL, 'M' as u32)));
+        custom.set(ToolbarAction::Undo, Some(crate::config::Hotkey::new(MOD_CONTROL, VK_Z as u32)));
+        check(&custom, ButtonKind::AddToSet, "Add to set · multi", &["Ctrl", "M"]);
+        check(&custom, ButtonKind::Undo, "Undo", &["Ctrl", "Z"]);
+        assert_eq!(
+            custom.find_match(MOD_CONTROL, 'M' as u32),
+            Some(ToolbarAction::AddToSet)
+        );
+        assert!(matches!(
+            button_kind_for_action(ToolbarAction::AddToSet),
+            ButtonKind::AddToSet
+        ));
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::sync::Mutex;
 use crate::capture::{
     create_geist_font, create_typographic_format, fill_round, lerp_color, stroke_round,
 };
-use crate::config::{default_save_dir, format_hotkey, next_screenshot_name, Config, SaveFormat};
+use crate::config::{
+    default_save_dir, hotkey_parts, next_screenshot_name, Config, Hotkey, SaveFormat, ToolbarAction,
+};
 use crate::updater::{
     download_installer, fetch_latest_release, is_newer_version, ReleaseInfo, CURRENT_VERSION,
 };
@@ -18,7 +20,7 @@ const OPTIONS_CLASS: &str = "Cishot.Options";
 const TIMER_ANIM: usize = 2;
 
 const CLIENT_W: i32 = 540;
-const BASE_CLIENT_H: i32 = 754;
+const BASE_CLIENT_H: i32 = 708;
 const SUPERSAMPLE: f32 = 2.0;
 const MAX_NOTE_LINES: usize = 5;
 const NOTE_LINE_H: f32 = 16.0;
@@ -50,7 +52,22 @@ const COL_KEYCAP_LIP: u32 = 0xFF_0A0A0D;
 const COL_WELL_DEEP: u32 = 0xFF_14141A;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PrefsTab {
+    General,
+    Shortcuts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RecordTarget {
+    GlobalCapture,
+    GlobalMulti,
+    Toolbar(ToolbarAction),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HitId {
+    TabGeneral,
+    TabShortcuts,
     ToggleNotify,
     ToggleKeepSel,
     ToggleCursor,
@@ -59,7 +76,11 @@ enum HitId {
     ToggleAutoCloseShotSet,
     InfoPrioritize,
     ToggleHotkey,
-    HotkeyBox,
+    CaptureHotkeyBox,
+    ToggleMultiHotkey,
+    MultiHotkeyBox,
+    BtnResetShortcuts,
+    ToolbarHotkeyBox(ToolbarAction),
     BrowseDir,
     ResetDir,
     FmtPng,
@@ -99,8 +120,33 @@ pub struct OptionsCallbacks {
     pub on_apply: fn(Config, bool),
     pub on_recording_changed: fn(bool),
     pub on_install_update: InstallUpdateFn,
+    pub on_fade_in_done: Option<fn(HWND)>,
     pub on_close: fn(),
 }
+
+const ENTER_FADE_MS: u64 = 220;
+const EXIT_FADE_MS: u64 = 200;
+
+enum FadeKind {
+    In { started: Option<std::time::Instant> },
+    OutForInstall { path: PathBuf, started: Option<std::time::Instant> },
+}
+
+fn fade_alpha(elapsed_ms: u64, duration_ms: u64, is_in: bool) -> (u8, bool) {
+    if duration_ms == 0 || elapsed_ms >= duration_ms {
+        return (if is_in { 255 } else { 0 }, true);
+    }
+    let raw = (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0);
+    if is_in {
+        let u = 1.0 - raw;
+        let eased = 1.0 - u * u * u;
+        ((eased * 255.0).round().clamp(0.0, 255.0) as u8, false)
+    } else {
+        let eased = raw * raw * raw;
+        (((1.0 - eased) * 255.0).round().clamp(0.0, 255.0) as u8, false)
+    }
+}
+
 
 static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
 static UPDATE_QUEUE: Mutex<Vec<UpdateEvent>> = Mutex::new(Vec::new());
@@ -132,8 +178,13 @@ const INNER_W: f32 = INNER_R - INNER_L; // 460
 
 const HEADER_DIV_Y: f32 = 68.0;
 
-const BEHAVIOR_LABEL_Y: f32 = 82.0;
-const GENERAL_Y: f32 = 102.0;
+const TAB_TRACK: RectFBox = RectFBox::new(CARD_X, 78.0, CARD_W, 34.0);
+const TAB_GENERAL_BOX: RectFBox = RectFBox::new(CARD_X + 3.0, 81.0, 241.0, 28.0);
+const TAB_SHORTCUTS_BOX: RectFBox = RectFBox::new(CARD_X + 248.0, 81.0, 241.0, 28.0);
+
+// General tab
+const BEHAVIOR_LABEL_Y: f32 = 124.0;
+const GENERAL_Y: f32 = 144.0;
 const ROW_H: f32 = 38.0;
 const GENERAL_ROWS: usize = 6;
 const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 228
@@ -141,35 +192,50 @@ const TOGGLE_W: f32 = 38.0;
 const TOGGLE_H: f32 = 20.0;
 const TOGGLE_X: f32 = INNER_R - TOGGLE_W; // 462
 const INFO_ICON_D: f32 = 16.0;
-const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 261.0, 24.0, 24.0);
+const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 303.0, 24.0, 24.0);
 
-const HOTKEY_LABEL_Y: f32 = 346.0;
-const HOTKEY_Y: f32 = 366.0;
-const HOTKEY_H: f32 = 54.0;
-const HK_BOX: RectFBox = RectFBox::new(328.0, 376.0, 172.0, 34.0);
-
-const OUTPUT_LABEL_Y: f32 = 436.0;
-const OUTPUT_Y: f32 = 456.0;
+const OUTPUT_LABEL_Y: f32 = 388.0;
+const OUTPUT_Y: f32 = 408.0;
 const OUTPUT_ROW1_H: f32 = 84.0;
 const OUTPUT_ROW2_H: f32 = 50.0;
 const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 134
-const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 470.0, 308.0, 32.0);
-const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 470.0, 60.0, 32.0);
-const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 470.0, 76.0, 32.0);
+const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 422.0, 308.0, 32.0);
+const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 422.0, 60.0, 32.0);
+const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 422.0, 76.0, 32.0);
 
-const FMT_TRACK: RectFBox = RectFBox::new(316.0, 549.0, 184.0, 32.0);
-const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 552.0, 58.0, 26.0);
-const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 552.0, 58.0, 26.0);
-const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 552.0, 58.0, 26.0);
+const FMT_TRACK: RectFBox = RectFBox::new(316.0, 501.0, 184.0, 32.0);
+const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 504.0, 58.0, 26.0);
+const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 504.0, 58.0, 26.0);
+const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 504.0, 58.0, 26.0);
 
-const UPDATES_LABEL_Y: f32 = 604.0;
-const UPDATES_Y: f32 = 624.0;
+const UPDATES_LABEL_Y: f32 = 558.0;
+const UPDATES_Y: f32 = 578.0;
 const UPDATES_ROW_H: f32 = 52.0;
-const BTN_UPDATE: RectFBox = RectFBox::new(374.0, 635.0, 126.0, 30.0);
+const BTN_UPDATE: RectFBox = RectFBox::new(374.0, 589.0, 126.0, 30.0);
 
-const FOOTER_DIV_BASE_Y: f32 = 692.0;
-const BTN_CANCEL_BASE: RectFBox = RectFBox::new(324.0, 704.0, 82.0, 34.0);
-const BTN_SAVE_BASE: RectFBox = RectFBox::new(416.0, 704.0, 100.0, 34.0);
+// Shortcuts tab
+const SC_GLOBAL_LABEL_Y: f32 = 124.0;
+const SC_GLOBAL_Y: f32 = 144.0;
+const SC_GLOBAL_ROW_H: f32 = 46.0;
+const SC_GLOBAL_H: f32 = SC_GLOBAL_ROW_H * 2.0; // 92
+const SC_CAP_BOX: RectFBox = RectFBox::new(328.0, 152.0, 172.0, 30.0);
+const SC_MULTI_BOX: RectFBox = RectFBox::new(328.0, 198.0, 172.0, 30.0);
+
+const SC_TB_LABEL_Y: f32 = 254.0;
+const BTN_RESET_SHORTCUTS: RectFBox = RectFBox::new(408.0, 248.0, 108.0, 24.0);
+const SC_TB_Y: f32 = 276.0;
+const SC_TB_ROWS: usize = 9;
+const SC_TB_ROW_H: f32 = 36.0;
+const SC_TB_PAD_Y: f32 = 5.0;
+const SC_TB_H: f32 = SC_TB_PAD_Y * 2.0 + (SC_TB_ROWS as f32) * SC_TB_ROW_H; // 334
+const SC_TB_BOX_W: f32 = 104.0;
+const SC_TB_BOX_H: f32 = 26.0;
+const SC_HINT_Y: f32 = 618.0;
+
+// Shared footer
+const FOOTER_DIV_BASE_Y: f32 = 646.0;
+const BTN_CANCEL_BASE: RectFBox = RectFBox::new(324.0, 658.0, 82.0, 34.0);
+const BTN_SAVE_BASE: RectFBox = RectFBox::new(416.0, 658.0, 100.0, 34.0);
 
 pub const TOAST_ANCHOR_RIGHT: f32 = CARD_X + CARD_W;
 pub const TOAST_ANCHOR_BOTTOM: f32 = FOOTER_DIV_BASE_Y - 4.0;
@@ -309,22 +375,29 @@ struct OptionsState {
 
     cfg: Config,
     autostart: bool,
+    tab: PrefsTab,
 
-    toggle_anim: [f32; 7],
+    toggle_anim: [f32; 8],
     animating: bool,
 
     hover: Option<HitId>,
     tracking_leave: bool,
     info_rect: RectFBox,
     info_pinned: bool,
-    recording_hotkey: bool,
+    recording: Option<RecordTarget>,
+    shortcut_note: Option<String>,
     update: UpdateStatus,
     update_note_lines: Vec<String>,
+    update_extra_h: f32,
     extra_h: f32,
+
+    fade: Option<FadeKind>,
+    fade_ticker: Option<VsyncTicker>,
 
     on_apply: fn(Config, bool),
     on_recording_changed: fn(bool),
     on_install_update: fn(&Path) -> Result<(), String>,
+    on_fade_in_done: Option<fn(HWND)>,
     on_close: fn(),
 }
 
@@ -338,16 +411,19 @@ pub fn is_recording_hotkey() -> bool {
     RECORDING_HOTKEY.with(|f| f.get())
 }
 
-fn set_recording(st: &mut OptionsState, recording: bool) -> Option<fn(bool)> {
-    if st.recording_hotkey == recording {
-        return None;
+fn set_recording(st: &mut OptionsState, target: Option<RecordTarget>) -> Option<fn(bool)> {
+    let prev_on = st.recording.is_some();
+    let next_on = target.is_some();
+    st.recording = target;
+    RECORDING_HOTKEY.with(|f| f.set(next_on));
+    if prev_on != next_on {
+        Some(st.on_recording_changed)
+    } else {
+        None
     }
-    st.recording_hotkey = recording;
-    RECORDING_HOTKEY.with(|f| f.set(recording));
-    Some(st.on_recording_changed)
 }
 
-fn toggle_targets(st: &OptionsState) -> [f32; 7] {
+fn toggle_targets(st: &OptionsState) -> [f32; 8] {
     [
         if st.cfg.show_notifications { 1.0 } else { 0.0 },
         if st.cfg.keep_selection { 1.0 } else { 0.0 },
@@ -356,6 +432,7 @@ fn toggle_targets(st: &OptionsState) -> [f32; 7] {
         if st.cfg.prioritize_screenshot { 1.0 } else { 0.0 },
         if st.cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if st.cfg.hotkey_enabled { 1.0 } else { 0.0 },
+        if st.cfg.multi_hotkey_enabled { 1.0 } else { 0.0 },
     ]
 }
 
@@ -369,15 +446,33 @@ fn row_hit_rect(row: usize) -> RectFBox {
     RectFBox::new(CARD_X + 6.0, ry, CARD_W - 12.0, ROW_H - 6.0)
 }
 
-fn hotkey_toggle_rect() -> RectFBox {
-    RectFBox::new(INNER_L, HOTKEY_Y + (HOTKEY_H - TOGGLE_H) * 0.5, TOGGLE_W, TOGGLE_H)
+fn sc_global_toggle_rect(row: usize) -> RectFBox {
+    let ry = SC_GLOBAL_Y + (row as f32) * SC_GLOBAL_ROW_H;
+    RectFBox::new(INNER_L, ry + (SC_GLOBAL_ROW_H - TOGGLE_H) * 0.5, TOGGLE_W, TOGGLE_H)
 }
 
-fn hotkey_toggle_hit() -> RectFBox {
-    RectFBox::new(CARD_X + 6.0, HOTKEY_Y + 6.0, 224.0, HOTKEY_H - 12.0)
+fn sc_global_toggle_hit(row: usize) -> RectFBox {
+    let ry = SC_GLOBAL_Y + (row as f32) * SC_GLOBAL_ROW_H;
+    RectFBox::new(CARD_X + 6.0, ry + 6.0, 232.0, SC_GLOBAL_ROW_H - 12.0)
+}
+
+fn sc_toolbar_cell(action: ToolbarAction) -> (f32, f32, f32, f32) {
+    let idx = action.index();
+    let col = idx / SC_TB_ROWS;
+    let row = idx % SC_TB_ROWS;
+    let cell_l = if col == 0 { 36.0 } else { 282.0 };
+    let cell_r = if col == 0 { 258.0 } else { 504.0 };
+    let ry = SC_TB_Y + SC_TB_PAD_Y + (row as f32) * SC_TB_ROW_H;
+    (cell_l, ry, cell_r - cell_l, SC_TB_ROW_H)
+}
+
+fn sc_toolbar_box(action: ToolbarAction) -> RectFBox {
+    let (cl, ry, cw, rh) = sc_toolbar_cell(action);
+    RectFBox::new(cl + cw - SC_TB_BOX_W, ry + (rh - SC_TB_BOX_H) * 0.5, SC_TB_BOX_W, SC_TB_BOX_H)
 }
 
 fn hit_test(
+    tab: PrefsTab,
     hotkey_enabled: bool,
     info_rect: RectFBox,
     extra_h: f32,
@@ -390,66 +485,82 @@ fn hit_test(
     if btn_cancel_rect(extra_h).contains(px, py) {
         return Some(HitId::BtnCancel);
     }
-    if BTN_UPDATE.contains(px, py) {
-        return Some(HitId::BtnUpdate);
+    if TAB_GENERAL_BOX.contains(px, py) {
+        return Some(HitId::TabGeneral);
     }
-    if BTN_BROWSE.contains(px, py) {
-        return Some(HitId::BrowseDir);
+    if TAB_SHORTCUTS_BOX.contains(px, py) {
+        return Some(HitId::TabShortcuts);
     }
-    if BTN_RESET_DIR.contains(px, py) {
-        return Some(HitId::ResetDir);
-    }
-    if info_rect.contains(px, py) {
-        return Some(HitId::InfoPrioritize);
-    }
-    if row_hit_rect(0).contains(px, py) {
-        return Some(HitId::ToggleNotify);
-    }
-    if row_hit_rect(1).contains(px, py) {
-        return Some(HitId::ToggleKeepSel);
-    }
-    if row_hit_rect(2).contains(px, py) {
-        return Some(HitId::ToggleCursor);
-    }
-    if row_hit_rect(3).contains(px, py) {
-        return Some(HitId::ToggleAutostart);
-    }
-    if row_hit_rect(4).contains(px, py) {
-        return Some(HitId::TogglePrioritize);
-    }
-    if row_hit_rect(5).contains(px, py) {
-        return Some(HitId::ToggleAutoCloseShotSet);
-    }
-    if hotkey_toggle_hit().contains(px, py) {
-        return Some(HitId::ToggleHotkey);
-    }
-    if hotkey_enabled && HK_BOX.contains(px, py) {
-        return Some(HitId::HotkeyBox);
-    }
-    if FMT_PNG_BOX.contains(px, py) {
-        return Some(HitId::FmtPng);
-    }
-    if FMT_JPG_BOX.contains(px, py) {
-        return Some(HitId::FmtJpg);
-    }
-    if FMT_BMP_BOX.contains(px, py) {
-        return Some(HitId::FmtBmp);
+    match tab {
+        PrefsTab::General => {
+            if BTN_UPDATE.contains(px, py) {
+                return Some(HitId::BtnUpdate);
+            }
+            if BTN_BROWSE.contains(px, py) {
+                return Some(HitId::BrowseDir);
+            }
+            if BTN_RESET_DIR.contains(px, py) {
+                return Some(HitId::ResetDir);
+            }
+            if info_rect.contains(px, py) {
+                return Some(HitId::InfoPrioritize);
+            }
+            if row_hit_rect(0).contains(px, py) {
+                return Some(HitId::ToggleNotify);
+            }
+            if row_hit_rect(1).contains(px, py) {
+                return Some(HitId::ToggleKeepSel);
+            }
+            if row_hit_rect(2).contains(px, py) {
+                return Some(HitId::ToggleCursor);
+            }
+            if row_hit_rect(3).contains(px, py) {
+                return Some(HitId::ToggleAutostart);
+            }
+            if row_hit_rect(4).contains(px, py) {
+                return Some(HitId::TogglePrioritize);
+            }
+            if row_hit_rect(5).contains(px, py) {
+                return Some(HitId::ToggleAutoCloseShotSet);
+            }
+            if FMT_PNG_BOX.contains(px, py) {
+                return Some(HitId::FmtPng);
+            }
+            if FMT_JPG_BOX.contains(px, py) {
+                return Some(HitId::FmtJpg);
+            }
+            if FMT_BMP_BOX.contains(px, py) {
+                return Some(HitId::FmtBmp);
+            }
+        }
+        PrefsTab::Shortcuts => {
+            if sc_global_toggle_hit(0).contains(px, py) {
+                return Some(HitId::ToggleHotkey);
+            }
+            if hotkey_enabled && SC_CAP_BOX.contains(px, py) {
+                return Some(HitId::CaptureHotkeyBox);
+            }
+            if sc_global_toggle_hit(1).contains(px, py) {
+                return Some(HitId::ToggleMultiHotkey);
+            }
+            if SC_MULTI_BOX.contains(px, py) {
+                return Some(HitId::MultiHotkeyBox);
+            }
+            if BTN_RESET_SHORTCUTS.contains(px, py) {
+                return Some(HitId::BtnResetShortcuts);
+            }
+            for action in ToolbarAction::ALL {
+                if sc_toolbar_box(action).contains(px, py) {
+                    return Some(HitId::ToolbarHotkeyBox(action));
+                }
+            }
+        }
     }
     None
 }
 
 fn hotkey_keys(mods: u32, vk: u32) -> Vec<String> {
-    let raw = format_hotkey(mods, vk);
-    let parts: Vec<String> = raw
-        .split(" + ")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        vec!["None".to_string()]
-    } else {
-        parts
-    }
+    hotkey_parts(mods, vk)
 }
 
 fn ellipsize_path(path: &str, max_chars: usize) -> String {
@@ -493,6 +604,7 @@ pub fn show_options_dialog(
     owner_hwnd: HWND,
     current_cfg: Config,
     autostart: bool,
+    fade_in: bool,
     callbacks: OptionsCallbacks,
 ) -> HWND {
     unsafe {
@@ -509,7 +621,9 @@ pub fn show_options_dialog(
         }
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WS_EX_DLGMODALFRAME;
+        // Always create layered (alpha 255 normally, 0 for fade-in) to avoid
+        // a mid-life WS_EX_LAYERED transition hitch when fading out for updates.
+        let ex_style = WS_EX_DLGMODALFRAME | WS_EX_LAYERED;
         let sys_dpi = GetDpiForSystem().max(96);
         let init_scale = (sys_dpi as f32) / 96.0;
         let mut phys_w = ((CLIENT_W as f32) * init_scale).round() as i32;
@@ -546,6 +660,10 @@ pub fn show_options_dialog(
             (callbacks.on_close)();
             return 0;
         }
+
+        let init_alpha = if fade_in { 0 } else { 255 };
+        let layered_ok = SetLayeredWindowAttributes(hwnd, 0, init_alpha, LWA_ALPHA) != 0;
+        let start_fade_in = fade_in && layered_ok;
 
         let ico_sm = create_app_icon(16);
         let ico_lg = create_app_icon(32);
@@ -608,6 +726,7 @@ pub fn show_options_dialog(
             if cfg_init.prioritize_screenshot { 1.0 } else { 0.0 },
             if cfg_init.auto_close_shot_set { 1.0 } else { 0.0 },
             if cfg_init.hotkey_enabled { 1.0 } else { 0.0 },
+            if cfg_init.multi_hotkey_enabled { 1.0 } else { 0.0 },
         ];
 
         OPT_HWND.with(|h| *h.borrow_mut() = hwnd);
@@ -626,19 +745,25 @@ pub fn show_options_dialog(
                 fonts,
                 cfg: cfg_init,
                 autostart,
+                tab: PrefsTab::General,
                 toggle_anim: init_toggles,
                 animating: false,
                 hover: None,
                 tracking_leave: false,
                 info_rect: INFO_ICON_FALLBACK,
                 info_pinned: false,
-                recording_hotkey: false,
+                recording: None,
+                shortcut_note: None,
                 update: UpdateStatus::Idle,
                 update_note_lines: Vec::new(),
+                update_extra_h: 0.0,
                 extra_h: 0.0,
+                fade: start_fade_in.then_some(FadeKind::In { started: None }),
+                fade_ticker: None,
                 on_apply: callbacks.on_apply,
                 on_recording_changed: callbacks.on_recording_changed,
                 on_install_update: callbacks.on_install_update,
+                on_fade_in_done: callbacks.on_fade_in_done,
                 on_close: callbacks.on_close,
             });
         });
@@ -651,6 +776,20 @@ pub fn show_options_dialog(
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+
+        if start_fade_in {
+            OPT_STATE.with(|s| {
+                if let Ok(mut b) = s.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.fade_ticker = Some(VsyncTicker::start(hwnd, WM_APP_FADE));
+                    }
+                }
+            });
+        } else if fade_in {
+            if let Some(cb) = callbacks.on_fade_in_done {
+                cb(hwnd);
+            }
+        }
         hwnd
     }
 }
@@ -1077,7 +1216,7 @@ unsafe fn resize_options_window(st: &mut OptionsState, new_extra_h: f32) {
     }
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_DLGMODALFRAME;
+    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_LAYERED;
     let dpi = GetDpiForWindow(st.hwnd).max(96);
     let mut wr = RECT::new(0, 0, phys_w, phys_h);
     if AdjustWindowRectExForDpi(&mut wr, style, 0, ex_style, dpi) == 0 {
@@ -1101,14 +1240,124 @@ unsafe fn resize_options_window(st: &mut OptionsState, new_extra_h: f32) {
 
 struct OptionsView<'a> {
     cfg: &'a Config,
-    toggle_anim: &'a [f32; 7],
+    tab: PrefsTab,
+    toggle_anim: &'a [f32; 8],
     hover: Option<HitId>,
     info_pinned: bool,
-    recording_hotkey: bool,
+    recording: Option<RecordTarget>,
+    shortcut_note: Option<&'a str>,
     update: &'a UpdateStatus,
     note_lines: &'a [String],
     extra_h: f32,
     scale: f32,
+}
+
+struct HotkeyWellSpec<'a> {
+    keys: &'a [String],
+    enabled: bool,
+    hovered: bool,
+    recording: bool,
+    compact: bool,
+    rs: f32,
+    line_w: f32,
+}
+
+unsafe fn draw_hotkey_well(
+    g: *mut GpGraphics,
+    fonts: &OptFonts,
+    rc: RectF,
+    spec: HotkeyWellSpec<'_>,
+) {
+    let HotkeyWellSpec {
+        keys,
+        enabled,
+        hovered,
+        recording,
+        compact,
+        rs,
+        line_w,
+    } = spec;
+    let bg = if !enabled {
+        COL_WELL_DEEP
+    } else if recording {
+        COL_RECORD_BG
+    } else if hovered {
+        COL_SURFACE_HOVER
+    } else {
+        COL_SURFACE_2
+    };
+    let border = if !enabled {
+        COL_HAIRLINE
+    } else if recording {
+        COL_ACCENT
+    } else if hovered {
+        COL_HAIRLINE_KEYCAP
+    } else {
+        COL_HAIRLINE_STRONG
+    };
+    let radius = (if compact { 6.0 } else { 7.0 } * rs).max(2.0);
+    fill_round(g, rc.x, rc.y, rc.width, rc.height, radius, bg);
+    stroke_round(g, rc, radius, border, if recording { 1.5 * line_w } else { line_w });
+
+    if recording {
+        let lbl = if compact { "Press key..." } else { "Press any key..." };
+        draw_text_cached(
+            g,
+            if compact { fonts.key_sm } else { fonts.body_bold },
+            fonts.fmt_center,
+            lbl,
+            rc,
+            COL_RECORD_TEXT,
+        );
+        return;
+    }
+    if keys.is_empty() {
+        draw_text_cached(
+            g,
+            if compact { fonts.meta } else { fonts.body },
+            fonts.fmt_center,
+            if compact { "—" } else { "Not set" },
+            rc,
+            COL_INK_MUTED,
+        );
+        return;
+    }
+    let kh = (if compact { 18.0 } else { 22.0 } * rs).round();
+    let kpad_x = (if compact { 5.0 } else { 8.0 } * rs).round();
+    let kmin_w = (if compact { 20.0 } else { 30.0 } * rs).round();
+    let kgap = (if compact { 3.0 } else { 5.0 } * rs).round();
+    let kfont = if compact { fonts.key_sm } else { fonts.key };
+    let widths: Vec<f32> = keys
+        .iter()
+        .map(|k| (measure_w(g, kfont, fonts.fmt_center, k) + kpad_x * 2.0).max(kmin_w))
+        .collect();
+    let total_w: f32 = widths.iter().sum::<f32>() + kgap * (keys.len().saturating_sub(1) as f32);
+    if total_w > rc.width - (8.0 * rs).round() {
+        let joined = keys.join("+");
+        let fitted = fit_single_line(g, fonts.key_sm, fonts.fmt_center, &joined, rc.width - (8.0 * rs).round());
+        draw_text_cached(
+            g,
+            fonts.key_sm,
+            fonts.fmt_center,
+            &fitted,
+            rc,
+            if enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
+        );
+        return;
+    }
+    let mut kx = (rc.x + (rc.width - total_w) * 0.5).round();
+    let ky = (rc.y + (rc.height - kh) * 0.5).round();
+    let kstyle = KeycapStyle {
+        font: kfont,
+        fmt: fonts.fmt_center,
+        radius: (if compact { 4.0 } else { 5.0 } * rs).max(2.0),
+        stroke_w: line_w,
+        enabled,
+    };
+    for (k, kw) in keys.iter().zip(widths.iter()) {
+        draw_keycap(g, RectF::new(kx, ky, *kw, kh), k, kstyle);
+        kx += *kw + kgap;
+    }
 }
 
 unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: OptionsView<'_>) -> RectFBox {
@@ -1145,485 +1394,611 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
     );
     let ver = format!("v{}", CURRENT_VERSION);
     let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, &ver) + 2.0;
-    let ver = ver.as_str();
     draw_text_cached(
         g,
         fonts.meta,
         fonts.fmt_near,
-        ver,
+        &ver,
         RectF::new(sx(CARD_X + CARD_W) - ver_w, sx(28.0), ver_w, sx(20.0)),
         COL_INK_MUTED,
     );
 
     fill_rect(g, sx(CARD_X), sx(HEADER_DIV_Y), sx(CARD_W), line_w, COL_HAIRLINE);
 
-    draw_text_cached(
-        g,
-        fonts.section,
-        fonts.fmt_near,
-        "Behavior",
-        RectF::new(sx(CARD_X + 2.0), sx(BEHAVIOR_LABEL_Y), sx(200.0), sx(16.0)),
-        COL_INK_SECONDARY,
-    );
-    draw_panel(g, sx(CARD_X), sx(GENERAL_Y), sx(CARD_W), sx(GENERAL_H), sr(10.0), line_w);
-
-    let general_rows: [(&str, HitId); GENERAL_ROWS] = [
-        ("Show notifications after copy or save", HitId::ToggleNotify),
-        ("Remember last capture area", HitId::ToggleKeepSel),
-        ("Include mouse cursor", HitId::ToggleCursor),
-        ("Launch on Windows startup", HitId::ToggleAutostart),
-        ("Prioritize screenshot", HitId::TogglePrioritize),
-        ("Auto-close shot set after copy or save", HitId::ToggleAutoCloseShotSet),
-    ];
-    let mut info_rect_log = INFO_ICON_FALLBACK;
-    let mut info_top_px = 0.0f32;
-    let info_active = view.info_pinned || view.hover == Some(HitId::InfoPrioritize);
-    for (i, (label, id)) in general_rows.iter().enumerate() {
-        let hovered = view.hover == Some(*id);
-        let ry = GENERAL_Y + (i as f32) * ROW_H;
-        if hovered {
-            let hr = row_hit_rect(i);
-            fill_round(g, sx(hr.x), sx(hr.y), sx(hr.w), sx(hr.h), sr(6.0), COL_SURFACE_HOVER);
-        }
-        draw_text_cached(
-            g,
-            fonts.body,
-            fonts.fmt_near,
-            label,
-            RectF::new(sx(INNER_L), sx(ry), sx(340.0), sx(ROW_H)),
-            COL_INK_PRIMARY,
-        );
-        if *id == HitId::TogglePrioritize {
-            let lw_px = measure_w(g, fonts.body, fonts.fmt_near, label);
-            let ix_px = sx(INNER_L) + lw_px + (8.0 * rs).round();
-            let id_px = (INFO_ICON_D * rs).round();
-            let iy_px = sx(ry) + ((sx(ROW_H) - id_px) * 0.5).round();
-            draw_info_badge(g, fonts.key_sm, fonts.fmt_center, (ix_px, iy_px, id_px), line_w, info_active);
-            let ix_log = ix_px / rs;
-            let iy_log = iy_px / rs;
-            info_rect_log = RectFBox::new(ix_log - 4.0, iy_log - 4.0, INFO_ICON_D + 8.0, INFO_ICON_D + 8.0);
-            info_top_px = iy_px;
-        }
-        let tr = row_toggle_rect(i);
-        draw_toggle(g, sx(tr.x), sx(tr.y), sx(tr.w), sx(tr.h), view.toggle_anim[i], hovered);
-        if i + 1 < GENERAL_ROWS {
-            fill_rect(g, sx(INNER_L), sx(ry + ROW_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
-        }
-    }
-
-    draw_text_cached(
-        g,
-        fonts.section,
-        fonts.fmt_near,
-        "Capture shortcut",
-        RectF::new(sx(CARD_X + 2.0), sx(HOTKEY_LABEL_Y), sx(220.0), sx(16.0)),
-        COL_INK_SECONDARY,
-    );
-    draw_panel(g, sx(CARD_X), sx(HOTKEY_Y), sx(CARD_W), sx(HOTKEY_H), sr(10.0), line_w);
-
-    let hk_tog_hover = view.hover == Some(HitId::ToggleHotkey);
-    let hk_tr = hotkey_toggle_rect();
-    draw_toggle(g, sx(hk_tr.x), sx(hk_tr.y), sx(hk_tr.w), sx(hk_tr.h), view.toggle_anim[6], hk_tog_hover);
-    draw_text_cached(
-        g,
-        fonts.body,
-        fonts.fmt_near,
-        "Global shortcut",
-        RectF::new(sx(INNER_L + TOGGLE_W + 12.0), sx(HOTKEY_Y), sx(200.0), sx(HOTKEY_H)),
-        if view.cfg.hotkey_enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
-    );
-
-    let hk_box_hover = view.hover == Some(HitId::HotkeyBox);
-    let hk_bg = if !view.cfg.hotkey_enabled {
-        COL_WELL_DEEP
-    } else if view.recording_hotkey {
-        COL_RECORD_BG
-    } else if hk_box_hover {
-        COL_SURFACE_HOVER
-    } else {
-        COL_SURFACE_2
-    };
-    let hk_border = if !view.cfg.hotkey_enabled {
-        COL_HAIRLINE
-    } else if view.recording_hotkey {
-        COL_ACCENT
-    } else if hk_box_hover {
-        COL_HAIRLINE_KEYCAP
-    } else {
-        COL_HAIRLINE_STRONG
-    };
-    let hk_rc = box_rc(HK_BOX);
-    fill_round(g, hk_rc.x, hk_rc.y, hk_rc.width, hk_rc.height, sr(7.0), hk_bg);
-    stroke_round(g, hk_rc, sr(7.0), hk_border, if view.recording_hotkey { 1.5 * line_w } else { line_w });
-
-    if view.recording_hotkey {
-        draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Press any key...", hk_rc, COL_RECORD_TEXT);
-    } else {
-        let keys = hotkey_keys(view.cfg.hotkey_mods, view.cfg.hotkey_vk);
-        let kh = sx(24.0);
-        let kpad_x = sx(9.0);
-        let kmin_w = sx(32.0);
-        let kgap = sx(5.0);
-        let widths: Vec<f32> = keys
-            .iter()
-            .map(|k| (measure_w(g, fonts.key, fonts.fmt_center, k) + kpad_x * 2.0).max(kmin_w))
-            .collect();
-        let total_w: f32 = widths.iter().sum::<f32>() + kgap * (keys.len().saturating_sub(1) as f32);
-        let mut kx = (hk_rc.x + (hk_rc.width - total_w) * 0.5).round();
-        let ky = (hk_rc.y + (hk_rc.height - kh) * 0.5).round();
-        let kstyle = KeycapStyle {
-            font: fonts.key,
-            fmt: fonts.fmt_center,
-            radius: sr(5.0),
-            stroke_w: line_w,
-            enabled: view.cfg.hotkey_enabled,
-        };
-        for (k, kw) in keys.iter().zip(widths.iter()) {
-            draw_keycap(g, RectF::new(kx, ky, *kw, kh), k, kstyle);
-            kx += *kw + kgap;
-        }
-    }
-
-    draw_text_cached(
-        g,
-        fonts.section,
-        fonts.fmt_near,
-        "Output",
-        RectF::new(sx(CARD_X + 2.0), sx(OUTPUT_LABEL_Y), sx(200.0), sx(16.0)),
-        COL_INK_SECONDARY,
-    );
-    draw_panel(g, sx(CARD_X), sx(OUTPUT_Y), sx(CARD_W), sx(OUTPUT_H), sr(10.0), line_w);
-
-    let path_rc = box_rc(PATH_BOX);
-    fill_round(g, path_rc.x, path_rc.y, path_rc.width, path_rc.height, sr(7.0), COL_SURFACE_2);
-    stroke_round(g, path_rc, sr(7.0), COL_HAIRLINE_STRONG, line_w);
-    draw_folder_icon(g, sx(PATH_BOX.x + 10.0), sx(PATH_BOX.y + 9.0), sx(14.0), COL_INK_SECONDARY);
-    let path_text_x = sx(PATH_BOX.x + 30.0);
-    let path_text_w = sx(PATH_BOX.w - 40.0);
-    let shown_dir = fit_path_text(g, fonts.body, fonts.fmt_near, &view.cfg.save_dir, path_text_w);
-    draw_text_cached(
-        g,
-        fonts.body,
-        fonts.fmt_near,
-        &shown_dir,
-        RectF::new(path_text_x, path_rc.y, path_text_w, path_rc.height),
-        COL_INK_PRIMARY,
-    );
-
-    let rs_hover = view.hover == Some(HitId::ResetDir);
-    let rs_rc = box_rc(BTN_RESET_DIR);
-    fill_round(g, rs_rc.x, rs_rc.y, rs_rc.width, rs_rc.height, sr(7.0), if rs_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
-    stroke_round(g, rs_rc, sr(7.0), if rs_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
-    draw_text_cached(g, fonts.body, fonts.fmt_center, "Reset", rs_rc, COL_INK_SECONDARY);
-
-    let br_hover = view.hover == Some(HitId::BrowseDir);
-    let br_rc = box_rc(BTN_BROWSE);
-    fill_round(g, br_rc.x, br_rc.y, br_rc.width, br_rc.height, sr(7.0), if br_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
-    stroke_round(g, br_rc, sr(7.0), if br_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
-    draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Browse", br_rc, COL_INK_PRIMARY);
-
-    let next_name = next_screenshot_name(&view.cfg.save_dir, view.cfg.save_format.ext());
-    let prefix = "Next file: ";
-    let prefix_w = measure_w(g, fonts.meta, fonts.fmt_near, prefix);
-    draw_text_cached(
-        g,
-        fonts.meta,
-        fonts.fmt_near,
-        prefix,
-        RectF::new(sx(INNER_L + 2.0), sx(506.0), prefix_w + 4.0, sx(15.0)),
-        COL_INK_MUTED,
-    );
-    draw_text_cached(
-        g,
-        fonts.meta,
-        fonts.fmt_near,
-        &next_name,
-        RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(506.0), sx(INNER_W) - prefix_w, sx(15.0)),
-        COL_INK_SECONDARY,
-    );
-    draw_text_cached(
-        g,
-        fonts.meta,
-        fonts.fmt_near,
-        "Continues where your screenshot folder left off.",
-        RectF::new(sx(INNER_L + 2.0), sx(521.0), sx(INNER_W), sx(15.0)),
-        COL_INK_MUTED,
-    );
-
-    fill_rect(g, sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
-
-    let fmt_label = "Save format";
-    let fmt_lw = measure_w(g, fonts.body, fonts.fmt_near, fmt_label);
-    draw_text_cached(
-        g,
-        fonts.body,
-        fonts.fmt_near,
-        fmt_label,
-        RectF::new(sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), fmt_lw + 4.0, sx(OUTPUT_ROW2_H)),
-        COL_INK_PRIMARY,
-    );
-    draw_text_cached(
-        g,
-        fonts.meta,
-        fonts.fmt_near,
-        "· max quality",
-        RectF::new(sx(INNER_L) + fmt_lw + sx(6.0), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(120.0), sx(OUTPUT_ROW2_H)),
-        COL_INK_MUTED,
-    );
-
-    let track_rc = box_rc(FMT_TRACK);
-    fill_round(g, track_rc.x, track_rc.y, track_rc.width, track_rc.height, sr(7.0), COL_WELL_DEEP);
-    stroke_round(g, track_rc, sr(7.0), COL_HAIRLINE, line_w);
-
-    let segs: [(RectFBox, &str, SaveFormat, HitId); 3] = [
-        (FMT_PNG_BOX, "PNG", SaveFormat::Png, HitId::FmtPng),
-        (FMT_JPG_BOX, "JPEG", SaveFormat::Jpeg, HitId::FmtJpg),
-        (FMT_BMP_BOX, "BMP", SaveFormat::Bmp, HitId::FmtBmp),
-    ];
-    for (box_r, label, fmt_kind, hid) in segs {
-        let active = view.cfg.save_format == fmt_kind;
+    // Segmented tab bar (General | Shortcuts)
+    let tab_track = box_rc(TAB_TRACK);
+    fill_round(g, tab_track.x, tab_track.y, tab_track.width, tab_track.height, sr(8.0), COL_WELL_DEEP);
+    stroke_round(g, tab_track, sr(8.0), COL_HAIRLINE, line_w);
+    for (box_r, label, tab_kind, hid) in [
+        (TAB_GENERAL_BOX, "General", PrefsTab::General, HitId::TabGeneral),
+        (TAB_SHORTCUTS_BOX, "Shortcuts", PrefsTab::Shortcuts, HitId::TabShortcuts),
+    ] {
+        let active = view.tab == tab_kind;
         let hov = view.hover == Some(hid);
-        let seg_rc = box_rc(box_r);
+        let rc = box_rc(box_r);
         if active {
-            fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), COL_SURFACE_KEYCAP);
-            stroke_round(g, seg_rc, sr(5.0), COL_HAIRLINE_KEYCAP, line_w);
+            fill_round(g, rc.x, rc.y, rc.width, rc.height, sr(6.0), COL_SURFACE_KEYCAP);
+            stroke_round(g, rc, sr(6.0), COL_HAIRLINE_KEYCAP, line_w);
         } else if hov {
-            fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), 0xFF_22222C);
+            fill_round(g, rc.x, rc.y, rc.width, rc.height, sr(6.0), 0xFF_22222C);
         }
         draw_text_cached(
             g,
             if active { fonts.body_bold } else { fonts.body },
             fonts.fmt_center,
             label,
-            seg_rc,
+            rc,
             if active { COL_INK_PRIMARY } else { COL_INK_SECONDARY },
         );
     }
 
-    draw_text_cached(
-        g,
-        fonts.section,
-        fonts.fmt_near,
-        "Updates",
-        RectF::new(sx(CARD_X + 2.0), sx(UPDATES_LABEL_Y), sx(200.0), sx(16.0)),
-        COL_INK_SECONDARY,
-    );
-    let updates_h = UPDATES_ROW_H + view.extra_h;
-    draw_panel(g, sx(CARD_X), sx(UPDATES_Y), sx(CARD_W), sx(updates_h), sr(10.0), line_w);
+    let mut info_rect_log = INFO_ICON_FALLBACK;
+    let mut info_top_px = 0.0f32;
+    let info_active = view.tab == PrefsTab::General
+        && (view.info_pinned || view.hover == Some(HitId::InfoPrioritize));
 
-    let status_max_w = sx(BTN_UPDATE.x - INNER_L - 12.0);
-    let (title_text, sub_text, title_color, btn_label, btn_primary, btn_enabled, progress_frac) =
-        match view.update {
-            UpdateStatus::Idle => (
-                format!("Current version v{}", CURRENT_VERSION),
-                None,
-                COL_INK_PRIMARY,
-                "Check updates",
-                false,
-                true,
-                None,
-            ),
-            UpdateStatus::Checking => (
-                "Checking GitHub releases...".to_string(),
-                None,
-                COL_INK_SECONDARY,
-                "Checking...",
-                false,
-                false,
-                None,
-            ),
-            UpdateStatus::UpToDate => (
-                format!("Up to date · v{}", CURRENT_VERSION),
-                None,
-                COL_INK_PRIMARY,
-                "Check again",
-                false,
-                true,
-                None,
-            ),
-            UpdateStatus::Available(rel) => {
-                let sz = format_bytes_mb(rel.size);
-                let sub = if sz.is_empty() {
-                    Some(format!("Ready to install from GitHub ({})", rel.tag))
-                } else {
-                    Some(format!("{} · auto-installs from GitHub", sz))
-                };
-                (
-                    format!("Update available · v{}", rel.version),
-                    sub,
-                    COL_INK_PRIMARY,
-                    "Update",
-                    true,
-                    true,
-                    None,
-                )
-            }
-            UpdateStatus::Downloading { release, received, total } => {
-                let denom = (*total).max(release.size);
-                let frac = if denom > 0 {
-                    (*received as f32 / denom as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let pct = (frac * 100.0).round() as u32;
-                (
-                    format!("Downloading v{} · {}%", release.version, pct),
-                    None,
-                    COL_INK_PRIMARY,
-                    "Downloading",
-                    false,
-                    false,
-                    Some(frac),
-                )
-            }
-            UpdateStatus::Installing => (
-                "Starting installer...".to_string(),
-                Some("Cishot will restart automatically.".to_string()),
-                COL_INK_PRIMARY,
-                "Installing...",
-                false,
-                false,
-                Some(1.0),
-            ),
-            UpdateStatus::Error(msg) => (
-                "Update failed".to_string(),
-                Some(msg.clone()),
-                COL_INK_PRIMARY,
-                "Retry",
-                false,
-                true,
-                None,
-            ),
-        };
+    if view.tab == PrefsTab::General {
+        draw_text_cached(
+            g,
+            fonts.section,
+            fonts.fmt_near,
+            "Behavior",
+            RectF::new(sx(CARD_X + 2.0), sx(BEHAVIOR_LABEL_Y), sx(200.0), sx(16.0)),
+            COL_INK_SECONDARY,
+        );
+        draw_panel(g, sx(CARD_X), sx(GENERAL_Y), sx(CARD_W), sx(GENERAL_H), sr(10.0), line_w);
 
-    if let Some(frac) = progress_frac {
+        let general_rows: [(&str, HitId); GENERAL_ROWS] = [
+            ("Show notifications after copy or save", HitId::ToggleNotify),
+            ("Remember last capture area", HitId::ToggleKeepSel),
+            ("Include mouse cursor", HitId::ToggleCursor),
+            ("Launch on Windows startup", HitId::ToggleAutostart),
+            ("Prioritize screenshot", HitId::TogglePrioritize),
+            ("Auto-close shot set after copy or save", HitId::ToggleAutoCloseShotSet),
+        ];
+        for (i, (label, id)) in general_rows.iter().enumerate() {
+            let hovered = view.hover == Some(*id);
+            let ry = GENERAL_Y + (i as f32) * ROW_H;
+            if hovered {
+                let hr = row_hit_rect(i);
+                fill_round(g, sx(hr.x), sx(hr.y), sx(hr.w), sx(hr.h), sr(6.0), COL_SURFACE_HOVER);
+            }
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_near,
+                label,
+                RectF::new(sx(INNER_L), sx(ry), sx(340.0), sx(ROW_H)),
+                COL_INK_PRIMARY,
+            );
+            if *id == HitId::TogglePrioritize {
+                let lw_px = measure_w(g, fonts.body, fonts.fmt_near, label);
+                let ix_px = sx(INNER_L) + lw_px + (8.0 * rs).round();
+                let id_px = (INFO_ICON_D * rs).round();
+                let iy_px = sx(ry) + ((sx(ROW_H) - id_px) * 0.5).round();
+                draw_info_badge(g, fonts.key_sm, fonts.fmt_center, (ix_px, iy_px, id_px), line_w, info_active);
+                let ix_log = ix_px / rs;
+                let iy_log = iy_px / rs;
+                info_rect_log = RectFBox::new(ix_log - 4.0, iy_log - 4.0, INFO_ICON_D + 8.0, INFO_ICON_D + 8.0);
+                info_top_px = iy_px;
+            }
+            let tr = row_toggle_rect(i);
+            draw_toggle(g, sx(tr.x), sx(tr.y), sx(tr.w), sx(tr.h), view.toggle_anim[i], hovered);
+            if i + 1 < GENERAL_ROWS {
+                fill_rect(g, sx(INNER_L), sx(ry + ROW_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+            }
+        }
+
+        draw_text_cached(
+            g,
+            fonts.section,
+            fonts.fmt_near,
+            "Output",
+            RectF::new(sx(CARD_X + 2.0), sx(OUTPUT_LABEL_Y), sx(200.0), sx(16.0)),
+            COL_INK_SECONDARY,
+        );
+        draw_panel(g, sx(CARD_X), sx(OUTPUT_Y), sx(CARD_W), sx(OUTPUT_H), sr(10.0), line_w);
+
+        let path_rc = box_rc(PATH_BOX);
+        fill_round(g, path_rc.x, path_rc.y, path_rc.width, path_rc.height, sr(7.0), COL_SURFACE_2);
+        stroke_round(g, path_rc, sr(7.0), COL_HAIRLINE_STRONG, line_w);
+        draw_folder_icon(g, sx(PATH_BOX.x + 10.0), sx(PATH_BOX.y + 9.0), sx(14.0), COL_INK_SECONDARY);
+        let path_text_x = sx(PATH_BOX.x + 30.0);
+        let path_text_w = sx(PATH_BOX.w - 40.0);
+        let shown_dir = fit_path_text(g, fonts.body, fonts.fmt_near, &view.cfg.save_dir, path_text_w);
         draw_text_cached(
             g,
             fonts.body,
             fonts.fmt_near,
-            &title_text,
-            RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(20.0)),
-            title_color,
+            &shown_dir,
+            RectF::new(path_text_x, path_rc.y, path_text_w, path_rc.height),
+            COL_INK_PRIMARY,
         );
-        let bar_x = sx(INNER_L);
-        let bar_y = sx(UPDATES_Y + 34.0);
-        let bar_w = status_max_w;
-        let bar_h = sx(5.0);
-        fill_round(g, bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, COL_WELL_DEEP);
-        let fill_w = (bar_w * frac).max(if frac > 0.0 { bar_h } else { 0.0 });
-        if fill_w > 0.0 {
-            fill_round(g, bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, COL_ACCENT);
-        }
-    } else if let Some(sub) = sub_text {
-        draw_text_cached(
-            g,
-            fonts.body_bold,
-            fonts.fmt_near,
-            &title_text,
-            RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(19.0)),
-            title_color,
-        );
-        let fitted_sub = fit_single_line(g, fonts.meta, fonts.fmt_near, &sub, status_max_w);
+
+        let rs_hover = view.hover == Some(HitId::ResetDir);
+        let rs_rc = box_rc(BTN_RESET_DIR);
+        fill_round(g, rs_rc.x, rs_rc.y, rs_rc.width, rs_rc.height, sr(7.0), if rs_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
+        stroke_round(g, rs_rc, sr(7.0), if rs_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
+        draw_text_cached(g, fonts.body, fonts.fmt_center, "Reset", rs_rc, COL_INK_SECONDARY);
+
+        let br_hover = view.hover == Some(HitId::BrowseDir);
+        let br_rc = box_rc(BTN_BROWSE);
+        fill_round(g, br_rc.x, br_rc.y, br_rc.width, br_rc.height, sr(7.0), if br_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
+        stroke_round(g, br_rc, sr(7.0), if br_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
+        draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Browse", br_rc, COL_INK_PRIMARY);
+
+        let next_name = next_screenshot_name(&view.cfg.save_dir, view.cfg.save_format.ext());
+        let prefix = "Next file: ";
+        let prefix_w = measure_w(g, fonts.meta, fonts.fmt_near, prefix);
         draw_text_cached(
             g,
             fonts.meta,
             fonts.fmt_near,
-            &fitted_sub,
-            RectF::new(sx(INNER_L), sx(UPDATES_Y + 26.0), status_max_w, sx(18.0)),
+            prefix,
+            RectF::new(sx(INNER_L + 2.0), sx(458.0), prefix_w + 4.0, sx(15.0)),
             COL_INK_MUTED,
         );
-    } else {
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            &next_name,
+            RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(458.0), sx(INNER_W) - prefix_w, sx(15.0)),
+            COL_INK_SECONDARY,
+        );
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            "Continues where your screenshot folder left off.",
+            RectF::new(sx(INNER_L + 2.0), sx(473.0), sx(INNER_W), sx(15.0)),
+            COL_INK_MUTED,
+        );
+
+        fill_rect(g, sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+
+        let fmt_label = "Save format";
+        let fmt_lw = measure_w(g, fonts.body, fonts.fmt_near, fmt_label);
         draw_text_cached(
             g,
             fonts.body,
             fonts.fmt_near,
-            &title_text,
-            RectF::new(sx(INNER_L), sx(UPDATES_Y), status_max_w, sx(UPDATES_ROW_H)),
-            title_color,
-        );
-    }
-
-    let upd_hover = btn_enabled && view.hover == Some(HitId::BtnUpdate);
-    let upd_rc = box_rc(BTN_UPDATE);
-    if btn_primary && btn_enabled {
-        fill_round(
-            g,
-            upd_rc.x,
-            upd_rc.y,
-            upd_rc.width,
-            upd_rc.height,
-            sr(7.0),
-            if upd_hover { COL_PRIMARY_BTN_HOVER } else { COL_PRIMARY_BTN },
-        );
-        draw_text_cached(g, fonts.body_bold, fonts.fmt_center, btn_label, upd_rc, COL_PRIMARY_BTN_INK);
-    } else {
-        fill_round(
-            g,
-            upd_rc.x,
-            upd_rc.y,
-            upd_rc.width,
-            upd_rc.height,
-            sr(7.0),
-            if !btn_enabled {
-                COL_WELL_DEEP
-            } else if upd_hover {
-                COL_SURFACE_HOVER
-            } else {
-                COL_SURFACE_2
-            },
-        );
-        stroke_round(
-            g,
-            upd_rc,
-            sr(7.0),
-            if !btn_enabled {
-                COL_HAIRLINE
-            } else if upd_hover {
-                COL_HAIRLINE_KEYCAP
-            } else {
-                COL_HAIRLINE_STRONG
-            },
-            line_w,
-        );
-        draw_text_cached(
-            g,
-            fonts.body,
-            fonts.fmt_center,
-            btn_label,
-            upd_rc,
-            if btn_enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
-        );
-    }
-
-    if !view.note_lines.is_empty() && view.extra_h > 0.0 {
-        let div_y = UPDATES_Y + UPDATES_ROW_H;
-        fill_rect(g, sx(INNER_L), sx(div_y), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
-        draw_text_cached(
-            g,
-            fonts.body_bold,
-            fonts.fmt_near,
-            "What's new",
-            RectF::new(sx(INNER_L), sx(div_y + 5.0), sx(200.0), sx(17.0)),
+            fmt_label,
+            RectF::new(sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), fmt_lw + 4.0, sx(OUTPUT_ROW2_H)),
             COL_INK_PRIMARY,
         );
-        let mut ny = div_y + 23.0;
-        for line in view.note_lines {
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            "· max quality",
+            RectF::new(sx(INNER_L) + fmt_lw + sx(6.0), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(120.0), sx(OUTPUT_ROW2_H)),
+            COL_INK_MUTED,
+        );
+
+        let track_rc = box_rc(FMT_TRACK);
+        fill_round(g, track_rc.x, track_rc.y, track_rc.width, track_rc.height, sr(7.0), COL_WELL_DEEP);
+        stroke_round(g, track_rc, sr(7.0), COL_HAIRLINE, line_w);
+
+        let segs: [(RectFBox, &str, SaveFormat, HitId); 3] = [
+            (FMT_PNG_BOX, "PNG", SaveFormat::Png, HitId::FmtPng),
+            (FMT_JPG_BOX, "JPEG", SaveFormat::Jpeg, HitId::FmtJpg),
+            (FMT_BMP_BOX, "BMP", SaveFormat::Bmp, HitId::FmtBmp),
+        ];
+        for (box_r, label, fmt_kind, hid) in segs {
+            let active = view.cfg.save_format == fmt_kind;
+            let hov = view.hover == Some(hid);
+            let seg_rc = box_rc(box_r);
+            if active {
+                fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), COL_SURFACE_KEYCAP);
+                stroke_round(g, seg_rc, sr(5.0), COL_HAIRLINE_KEYCAP, line_w);
+            } else if hov {
+                fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), 0xFF_22222C);
+            }
+            draw_text_cached(
+                g,
+                if active { fonts.body_bold } else { fonts.body },
+                fonts.fmt_center,
+                label,
+                seg_rc,
+                if active { COL_INK_PRIMARY } else { COL_INK_SECONDARY },
+            );
+        }
+
+        draw_text_cached(
+            g,
+            fonts.section,
+            fonts.fmt_near,
+            "Updates",
+            RectF::new(sx(CARD_X + 2.0), sx(UPDATES_LABEL_Y), sx(200.0), sx(16.0)),
+            COL_INK_SECONDARY,
+        );
+        let updates_h = UPDATES_ROW_H + view.extra_h;
+        draw_panel(g, sx(CARD_X), sx(UPDATES_Y), sx(CARD_W), sx(updates_h), sr(10.0), line_w);
+
+        let status_max_w = sx(BTN_UPDATE.x - INNER_L - 12.0);
+        let (title_text, sub_text, title_color, btn_label, btn_primary, btn_enabled, progress_frac) =
+            match view.update {
+                UpdateStatus::Idle => (
+                    format!("Current version v{}", CURRENT_VERSION),
+                    None,
+                    COL_INK_PRIMARY,
+                    "Check updates",
+                    false,
+                    true,
+                    None,
+                ),
+                UpdateStatus::Checking => (
+                    "Checking GitHub releases...".to_string(),
+                    None,
+                    COL_INK_SECONDARY,
+                    "Checking...",
+                    false,
+                    false,
+                    None,
+                ),
+                UpdateStatus::UpToDate => (
+                    format!("Up to date · v{}", CURRENT_VERSION),
+                    None,
+                    COL_INK_PRIMARY,
+                    "Check again",
+                    false,
+                    true,
+                    None,
+                ),
+                UpdateStatus::Available(rel) => {
+                    let sz = format_bytes_mb(rel.size);
+                    let sub = if sz.is_empty() {
+                        Some(format!("Ready to install from GitHub ({})", rel.tag))
+                    } else {
+                        Some(format!("{} · auto-installs from GitHub", sz))
+                    };
+                    (
+                        format!("Update available · v{}", rel.version),
+                        sub,
+                        COL_INK_PRIMARY,
+                        "Update",
+                        true,
+                        true,
+                        None,
+                    )
+                }
+                UpdateStatus::Downloading { release, received, total } => {
+                    let denom = (*total).max(release.size);
+                    let frac = if denom > 0 {
+                        (*received as f32 / denom as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pct = (frac * 100.0).round() as u32;
+                    (
+                        format!("Downloading v{} · {}%", release.version, pct),
+                        None,
+                        COL_INK_PRIMARY,
+                        "Downloading",
+                        false,
+                        false,
+                        Some(frac),
+                    )
+                }
+                UpdateStatus::Installing => (
+                    "Starting installer...".to_string(),
+                    Some("Cishot will restart automatically.".to_string()),
+                    COL_INK_PRIMARY,
+                    "Installing...",
+                    false,
+                    false,
+                    Some(1.0),
+                ),
+                UpdateStatus::Error(msg) => (
+                    "Update failed".to_string(),
+                    Some(msg.clone()),
+                    COL_INK_PRIMARY,
+                    "Retry",
+                    false,
+                    true,
+                    None,
+                ),
+            };
+
+        if let Some(frac) = progress_frac {
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_near,
+                &title_text,
+                RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(20.0)),
+                title_color,
+            );
+            let bar_x = sx(INNER_L);
+            let bar_y = sx(UPDATES_Y + 34.0);
+            let bar_w = status_max_w;
+            let bar_h = sx(5.0);
+            fill_round(g, bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, COL_WELL_DEEP);
+            let fill_w = (bar_w * frac).max(if frac > 0.0 { bar_h } else { 0.0 });
+            if fill_w > 0.0 {
+                fill_round(g, bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, COL_ACCENT);
+            }
+        } else if let Some(sub) = sub_text {
+            draw_text_cached(
+                g,
+                fonts.body_bold,
+                fonts.fmt_near,
+                &title_text,
+                RectF::new(sx(INNER_L), sx(UPDATES_Y + 8.0), status_max_w, sx(19.0)),
+                title_color,
+            );
+            let fitted_sub = fit_single_line(g, fonts.meta, fonts.fmt_near, &sub, status_max_w);
             draw_text_cached(
                 g,
                 fonts.meta,
                 fonts.fmt_near,
-                line,
-                RectF::new(sx(INNER_L), sx(ny), sx(INNER_W), sx(NOTE_LINE_H)),
-                COL_INK_SECONDARY,
+                &fitted_sub,
+                RectF::new(sx(INNER_L), sx(UPDATES_Y + 26.0), status_max_w, sx(18.0)),
+                COL_INK_MUTED,
             );
-            ny += NOTE_LINE_H;
+        } else {
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_near,
+                &title_text,
+                RectF::new(sx(INNER_L), sx(UPDATES_Y), status_max_w, sx(UPDATES_ROW_H)),
+                title_color,
+            );
         }
+
+        let upd_hover = btn_enabled && view.hover == Some(HitId::BtnUpdate);
+        let upd_rc = box_rc(BTN_UPDATE);
+        if btn_primary && btn_enabled {
+            fill_round(
+                g,
+                upd_rc.x,
+                upd_rc.y,
+                upd_rc.width,
+                upd_rc.height,
+                sr(7.0),
+                if upd_hover { COL_PRIMARY_BTN_HOVER } else { COL_PRIMARY_BTN },
+            );
+            draw_text_cached(g, fonts.body_bold, fonts.fmt_center, btn_label, upd_rc, COL_PRIMARY_BTN_INK);
+        } else {
+            fill_round(
+                g,
+                upd_rc.x,
+                upd_rc.y,
+                upd_rc.width,
+                upd_rc.height,
+                sr(7.0),
+                if !btn_enabled {
+                    COL_WELL_DEEP
+                } else if upd_hover {
+                    COL_SURFACE_HOVER
+                } else {
+                    COL_SURFACE_2
+                },
+            );
+            stroke_round(
+                g,
+                upd_rc,
+                sr(7.0),
+                if !btn_enabled {
+                    COL_HAIRLINE
+                } else if upd_hover {
+                    COL_HAIRLINE_KEYCAP
+                } else {
+                    COL_HAIRLINE_STRONG
+                },
+                line_w,
+            );
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_center,
+                btn_label,
+                upd_rc,
+                if btn_enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
+            );
+        }
+
+        if !view.note_lines.is_empty() && view.extra_h > 0.0 {
+            let div_y = UPDATES_Y + UPDATES_ROW_H;
+            fill_rect(g, sx(INNER_L), sx(div_y), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+            draw_text_cached(
+                g,
+                fonts.body_bold,
+                fonts.fmt_near,
+                "What's new",
+                RectF::new(sx(INNER_L), sx(div_y + 5.0), sx(200.0), sx(17.0)),
+                COL_INK_PRIMARY,
+            );
+            let mut ny = div_y + 23.0;
+            for line in view.note_lines {
+                draw_text_cached(
+                    g,
+                    fonts.meta,
+                    fonts.fmt_near,
+                    line,
+                    RectF::new(sx(INNER_L), sx(ny), sx(INNER_W), sx(NOTE_LINE_H)),
+                    COL_INK_SECONDARY,
+                );
+                ny += NOTE_LINE_H;
+            }
+        }
+    } else {
+        draw_text_cached(
+            g,
+            fonts.section,
+            fonts.fmt_near,
+            "Global shortcuts",
+            RectF::new(sx(CARD_X + 2.0), sx(SC_GLOBAL_LABEL_Y), sx(220.0), sx(16.0)),
+            COL_INK_SECONDARY,
+        );
+        draw_panel(g, sx(CARD_X), sx(SC_GLOBAL_Y), sx(CARD_W), sx(SC_GLOBAL_H), sr(10.0), line_w);
+
+        let global_rows = [
+            (
+                "Capture screenshot",
+                view.cfg.hotkey_enabled,
+                6,
+                HitId::ToggleHotkey,
+                HitId::CaptureHotkeyBox,
+                SC_CAP_BOX,
+                RecordTarget::GlobalCapture,
+                hotkey_keys(view.cfg.hotkey_mods, view.cfg.hotkey_vk),
+            ),
+            (
+                "Multi-screenshot",
+                view.cfg.multi_hotkey_enabled,
+                7,
+                HitId::ToggleMultiHotkey,
+                HitId::MultiHotkeyBox,
+                SC_MULTI_BOX,
+                RecordTarget::GlobalMulti,
+                hotkey_keys(view.cfg.multi_hotkey_mods, view.cfg.multi_hotkey_vk),
+            ),
+        ];
+        for (i, (label, enabled, anim_idx, tog_hit, box_hit, box_spec, target, keys)) in
+            global_rows.iter().enumerate()
+        {
+            let ry = SC_GLOBAL_Y + (i as f32) * SC_GLOBAL_ROW_H;
+            let tr = sc_global_toggle_rect(i);
+            draw_toggle(
+                g,
+                sx(tr.x),
+                sx(tr.y),
+                sx(tr.w),
+                sx(tr.h),
+                view.toggle_anim[*anim_idx],
+                view.hover == Some(*tog_hit),
+            );
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_near,
+                label,
+                RectF::new(sx(INNER_L + TOGGLE_W + 12.0), sx(ry), sx(220.0), sx(SC_GLOBAL_ROW_H)),
+                if *enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
+            );
+            let is_rec = view.recording == Some(*target);
+            let well_active = *enabled
+                || is_rec
+                || (*target == RecordTarget::GlobalMulti && view.cfg.multi_hotkey_vk == 0);
+            draw_hotkey_well(
+                g,
+                fonts,
+                box_rc(*box_spec),
+                HotkeyWellSpec {
+                    keys,
+                    enabled: well_active,
+                    hovered: view.hover == Some(*box_hit),
+                    recording: is_rec,
+                    compact: false,
+                    rs,
+                    line_w,
+                },
+            );
+            if i == 0 {
+                fill_rect(g, sx(INNER_L), sx(ry + SC_GLOBAL_ROW_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+            }
+        }
+
+        draw_text_cached(
+            g,
+            fonts.section,
+            fonts.fmt_near,
+            "Toolbar shortcuts",
+            RectF::new(sx(CARD_X + 2.0), sx(SC_TB_LABEL_Y), sx(220.0), sx(16.0)),
+            COL_INK_SECONDARY,
+        );
+        let rst_hov = view.hover == Some(HitId::BtnResetShortcuts);
+        let rst_rc = box_rc(BTN_RESET_SHORTCUTS);
+        fill_round(
+            g,
+            rst_rc.x,
+            rst_rc.y,
+            rst_rc.width,
+            rst_rc.height,
+            sr(6.0),
+            if rst_hov { COL_SURFACE_HOVER } else { COL_SURFACE_2 },
+        );
+        stroke_round(
+            g,
+            rst_rc,
+            sr(6.0),
+            if rst_hov { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG },
+            line_w,
+        );
+        draw_text_cached(g, fonts.meta, fonts.fmt_center, "Reset defaults", rst_rc, COL_INK_SECONDARY);
+
+        draw_panel(g, sx(CARD_X), sx(SC_TB_Y), sx(CARD_W), sx(SC_TB_H), sr(10.0), line_w);
+        fill_rect(
+            g,
+            sx(CARD_X + CARD_W * 0.5),
+            sx(SC_TB_Y + 10.0),
+            line_w,
+            sx(SC_TB_H - 20.0),
+            COL_HAIRLINE_ROW,
+        );
+
+        for action in ToolbarAction::ALL {
+            let (cl, ry, cw, rh) = sc_toolbar_cell(action);
+            let row = action.index() % SC_TB_ROWS;
+            if row + 1 < SC_TB_ROWS {
+                fill_rect(g, sx(cl), sx(ry + rh), sx(cw), line_w, COL_HAIRLINE_ROW);
+            }
+            let keys = view
+                .cfg
+                .toolbar_shortcuts
+                .get(action)
+                .map(|hk| hotkey_keys(hk.mods, hk.vk))
+                .unwrap_or_default();
+            let is_rec = view.recording == Some(RecordTarget::Toolbar(action));
+            let hovered = view.hover == Some(HitId::ToolbarHotkeyBox(action));
+            draw_text_cached(
+                g,
+                fonts.body,
+                fonts.fmt_near,
+                action.label(),
+                RectF::new(sx(cl + 2.0), sx(ry), sx(cw - SC_TB_BOX_W - 8.0), sx(rh)),
+                if !keys.is_empty() || is_rec { COL_INK_PRIMARY } else { COL_INK_SECONDARY },
+            );
+            draw_hotkey_well(
+                g,
+                fonts,
+                box_rc(sc_toolbar_box(action)),
+                HotkeyWellSpec {
+                    keys: &keys,
+                    enabled: true,
+                    hovered,
+                    recording: is_rec,
+                    compact: true,
+                    rs,
+                    line_w,
+                },
+            );
+        }
+
+        let (hint, hint_col) = match view.shortcut_note {
+            Some(note) => (note, COL_RECORD_TEXT),
+            None => (
+                "Click a box to record · Backspace to clear · Esc cancels",
+                COL_INK_MUTED,
+            ),
+        };
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            hint,
+            RectF::new(sx(CARD_X + 2.0), sx(SC_HINT_Y), sx(CARD_W - 4.0), sx(18.0)),
+            hint_col,
+        );
     }
 
     let footer_div_y = FOOTER_DIV_BASE_Y + view.extra_h;
     fill_rect(g, sx(CARD_X), sx(footer_div_y), sx(CARD_W), line_w, COL_HAIRLINE);
 
-    let hy = sx(711.0 + view.extra_h);
+    let hy = sx(665.0 + view.extra_h);
     let kh = sx(20.0);
     let esc_w = sx(32.0);
     let hint_style = KeycapStyle {
@@ -1680,10 +2055,12 @@ unsafe fn paint_options_into(st: &mut OptionsState, dst_g: *mut GpGraphics) {
             &st.fonts,
             OptionsView {
                 cfg: &st.cfg,
+                tab: st.tab,
                 toggle_anim: &st.toggle_anim,
                 hover: st.hover,
                 info_pinned: st.info_pinned,
-                recording_hotkey: st.recording_hotkey,
+                recording: st.recording,
+                shortcut_note: st.shortcut_note.as_deref(),
                 update: &st.update,
                 note_lines: &st.update_note_lines,
                 extra_h: st.extra_h,
@@ -1724,9 +2101,10 @@ unsafe fn paint_options(st: &mut OptionsState, hdc: HDC) {
 }
 
 struct PreviewSpec<'a> {
+    tab: PrefsTab,
     autostart: bool,
     info_open: bool,
-    recording_hotkey: bool,
+    recording: Option<RecordTarget>,
     update: &'a UpdateStatus,
     overlay_toast: Option<(&'a str, &'a str)>,
     scale: f32,
@@ -1738,21 +2116,26 @@ fn render_options_surface_to_png(
     spec: PreviewSpec<'_>,
 ) -> Result<(), String> {
     let PreviewSpec {
+        tab,
         autostart,
         info_open,
-        recording_hotkey,
+        recording,
         update,
         overlay_toast,
         scale,
     } = spec;
-    let note_lines = match update {
-        UpdateStatus::Available(rel) | UpdateStatus::Downloading { release: rel, .. } => unsafe {
-            let mut fonts = OptFonts::create(scale * SUPERSAMPLE);
-            let lines = measure_note_lines(&fonts, &rel.notes, scale);
-            fonts.destroy();
-            lines
-        },
-        _ => Vec::new(),
+    let note_lines = if tab == PrefsTab::General {
+        match update {
+            UpdateStatus::Available(rel) | UpdateStatus::Downloading { release: rel, .. } => unsafe {
+                let mut fonts = OptFonts::create(scale * SUPERSAMPLE);
+                let lines = measure_note_lines(&fonts, &rel.notes, scale);
+                fonts.destroy();
+                lines
+            },
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     let extra_h = whats_new_extra_h(note_lines.len());
     let pw = ((CLIENT_W as f32) * scale).round() as i32;
@@ -1769,6 +2152,7 @@ fn render_options_surface_to_png(
         if cfg.prioritize_screenshot { 1.0 } else { 0.0 },
         if cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if cfg.hotkey_enabled { 1.0 } else { 0.0 },
+        if cfg.multi_hotkey_enabled { 1.0 } else { 0.0 },
     ];
     unsafe {
         let mut ss_bmp: *mut GpBitmap = ptr::null_mut();
@@ -1785,10 +2169,12 @@ fn render_options_surface_to_png(
                 &fonts,
                 OptionsView {
                     cfg,
+                    tab,
                     toggle_anim: &toggles,
                     hover: None,
                     info_pinned: info_open,
-                    recording_hotkey,
+                    recording,
+                    shortcut_note: None,
                     update,
                     note_lines: &note_lines,
                     extra_h,
@@ -1864,9 +2250,10 @@ pub(crate) fn render_options_preview(
         path,
         cfg,
         PreviewSpec {
+            tab: PrefsTab::General,
             autostart,
             info_open,
-            recording_hotkey,
+            recording: recording_hotkey.then_some(RecordTarget::GlobalCapture),
             update: &UpdateStatus::Idle,
             overlay_toast: None,
             scale,
@@ -1892,9 +2279,10 @@ pub(crate) fn render_options_update_preview(path: &str, cfg: &Config, scale: f32
         path,
         cfg,
         PreviewSpec {
+            tab: PrefsTab::General,
             autostart: true,
             info_open: false,
-            recording_hotkey: false,
+            recording: None,
             update: &sample,
             overlay_toast: None,
             scale,
@@ -1914,11 +2302,29 @@ pub(crate) fn render_options_updated_preview(
         path,
         cfg,
         PreviewSpec {
+            tab: PrefsTab::General,
             autostart: true,
             info_open: false,
-            recording_hotkey: false,
+            recording: None,
             update: &UpdateStatus::Idle,
             overlay_toast: Some((from_ver, to_ver)),
+            scale,
+        },
+    )
+}
+
+/// Renders the Shortcuts tab showing global and toolbar shortcut bindings for `--selftest`.
+pub(crate) fn render_options_shortcuts_preview(path: &str, cfg: &Config, scale: f32) -> Result<(), String> {
+    render_options_surface_to_png(
+        path,
+        cfg,
+        PreviewSpec {
+            tab: PrefsTab::Shortcuts,
+            autostart: true,
+            info_open: false,
+            recording: None,
+            update: &UpdateStatus::Idle,
+            overlay_toast: None,
             scale,
         },
     )
@@ -1994,9 +2400,72 @@ unsafe fn capture_hotkey_key(vk: u32) {
     let cb = OPT_STATE.with(|s| {
         let mut b = s.try_borrow_mut().ok()?;
         let st = b.as_mut()?;
-        st.cfg.hotkey_mods = mods;
-        st.cfg.hotkey_vk = vk;
-        let cb = set_recording(st, false);
+        let target = st.recording?;
+        match target {
+            RecordTarget::GlobalCapture => {
+                let clash = st.cfg.multi_hotkey_enabled
+                    && st.cfg.multi_hotkey_vk == vk
+                    && st.cfg.multi_hotkey_mods == mods;
+                if clash {
+                    st.shortcut_note = Some("Conflicts with Multi-screenshot".into());
+                } else {
+                    st.cfg.hotkey_mods = mods;
+                    st.cfg.hotkey_vk = vk;
+                    st.shortcut_note = None;
+                }
+            }
+            RecordTarget::GlobalMulti => {
+                let clash = st.cfg.hotkey_enabled
+                    && st.cfg.hotkey_vk == vk
+                    && st.cfg.hotkey_mods == mods;
+                if clash {
+                    st.shortcut_note = Some("Conflicts with Capture screenshot".into());
+                } else {
+                    st.cfg.multi_hotkey_mods = mods;
+                    st.cfg.multi_hotkey_vk = vk;
+                    st.cfg.multi_hotkey_enabled = true;
+                    st.animating = true;
+                    st.shortcut_note = None;
+                }
+            }
+            RecordTarget::Toolbar(action) => {
+                let hk = Hotkey::new(mods, vk);
+                let displaced = st.cfg.toolbar_shortcuts.clear_conflicts(action, hk);
+                st.cfg.toolbar_shortcuts.set(action, Some(hk));
+                st.shortcut_note = displaced.map(|a| format!("Moved from {}", a.label()));
+            }
+        }
+        let cb = set_recording(st, None);
+        InvalidateRect(st.hwnd, ptr::null(), 0);
+        cb
+    });
+    if let Some(f) = cb {
+        f(false);
+    }
+}
+
+unsafe fn clear_recording_target() {
+    let cb = OPT_STATE.with(|s| {
+        let mut b = s.try_borrow_mut().ok()?;
+        let st = b.as_mut()?;
+        let target = st.recording?;
+        match target {
+            RecordTarget::GlobalCapture => {
+                st.shortcut_note = Some("Use the toggle to disable Capture screenshot".into());
+            }
+            RecordTarget::GlobalMulti => {
+                st.cfg.multi_hotkey_enabled = false;
+                st.cfg.multi_hotkey_mods = 0;
+                st.cfg.multi_hotkey_vk = 0;
+                st.animating = true;
+                st.shortcut_note = Some("Shortcut cleared".into());
+            }
+            RecordTarget::Toolbar(action) => {
+                st.cfg.toolbar_shortcuts.set(action, None);
+                st.shortcut_note = Some("Shortcut cleared".into());
+            }
+        }
+        let cb = set_recording(st, None);
         InvalidateRect(st.hwnd, ptr::null(), 0);
         cb
     });
@@ -2094,7 +2563,14 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                 }
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let next = hit_test(st.cfg.hotkey_enabled, st.info_rect, st.extra_h, raw_x * inv, raw_y * inv);
+                let next = hit_test(
+                    st.tab,
+                    st.cfg.hotkey_enabled,
+                    st.info_rect,
+                    st.extra_h,
+                    raw_x * inv,
+                    raw_y * inv,
+                );
                 if next != st.hover {
                     st.hover = next;
                     return true;
@@ -2136,19 +2612,28 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 let lines = measure_note_lines(&st.fonts, &rel.notes, st.scale);
                                 let new_extra = whats_new_extra_h(lines.len());
                                 st.update_note_lines = lines;
+                                st.update_extra_h = new_extra;
                                 st.update = UpdateStatus::Available(rel);
-                                resize_options_window(st, new_extra);
+                                if st.tab == PrefsTab::General {
+                                    resize_options_window(st, new_extra);
+                                }
                             } else {
                                 st.update_note_lines.clear();
+                                st.update_extra_h = 0.0;
                                 st.update = UpdateStatus::UpToDate;
-                                resize_options_window(st, 0.0);
+                                if st.tab == PrefsTab::General {
+                                    resize_options_window(st, 0.0);
+                                }
                             }
                             need_repaint = true;
                         }
                         UpdateEvent::CheckErr { gen, msg } if gen == current_gen => {
                             st.update_note_lines.clear();
+                            st.update_extra_h = 0.0;
                             st.update = UpdateStatus::Error(msg);
-                            resize_options_window(st, 0.0);
+                            if st.tab == PrefsTab::General {
+                                resize_options_window(st, 0.0);
+                            }
                             need_repaint = true;
                         }
                         UpdateEvent::Progress { gen, received, total } if gen == current_gen => {
@@ -2163,13 +2648,16 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         }
                         UpdateEvent::Downloaded { gen, path } if gen == current_gen => {
                             st.update = UpdateStatus::Installing;
-                            install_job = Some((st.on_install_update, path));
+                            st.fade = Some(FadeKind::OutForInstall { path, started: None });
                             need_repaint = true;
                         }
                         UpdateEvent::DownloadErr { gen, msg } if gen == current_gen => {
                             st.update_note_lines.clear();
+                            st.update_extra_h = 0.0;
                             st.update = UpdateStatus::Error(msg);
-                            resize_options_window(st, 0.0);
+                            if st.tab == PrefsTab::General {
+                                resize_options_window(st, 0.0);
+                            }
                             need_repaint = true;
                         }
                         _ => {}
@@ -2178,6 +2666,42 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             });
             if need_repaint {
                 InvalidateRect(hwnd, ptr::null(), 0);
+                // Flush "Installing…" into the DWM surface before starting the fade-out ticker.
+                let start_out = OPT_STATE.with(|s| {
+                    s.try_borrow()
+                        .ok()
+                        .and_then(|b| {
+                            b.as_ref().map(|st| {
+                                matches!(st.fade, Some(FadeKind::OutForInstall { .. }))
+                                    && st.fade_ticker.is_none()
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+                if start_out {
+                    UpdateWindow(hwnd);
+                    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != 0 {
+                        OPT_STATE.with(|s| {
+                            if let Ok(mut b) = s.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.fade_ticker = Some(VsyncTicker::start(hwnd, WM_APP_FADE));
+                                }
+                            }
+                        });
+                    } else {
+                        let fallback = OPT_STATE.with(|s| {
+                            let mut b = s.try_borrow_mut().ok()?;
+                            let st = b.as_mut()?;
+                            match st.fade.take() {
+                                Some(FadeKind::OutForInstall { path, .. }) => Some((st.on_install_update, path)),
+                                _ => None,
+                            }
+                        });
+                        if fallback.is_some() {
+                            install_job = fallback;
+                        }
+                    }
+                }
             }
             if let Some((installer_cb, path)) = install_job {
                 if let Err(err) = installer_cb(&path) {
@@ -2195,7 +2719,84 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             0
         }
+        WM_APP_FADE => {
+            enum FadeDone {
+                None,
+                ShowToast(fn(HWND)),
+                Install(InstallUpdateFn, PathBuf),
+            }
+            let done_action = OPT_STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return FadeDone::None };
+                let Some(st) = b.as_mut() else { return FadeDone::None };
+                if let Some(ticker) = st.fade_ticker.as_ref() {
+                    ticker.ack();
+                }
+                let Some(fade) = st.fade.as_mut() else {
+                    st.fade_ticker = None;
+                    return FadeDone::None;
+                };
+                match fade {
+                    FadeKind::In { started } => {
+                        let t0 = *started.get_or_insert_with(std::time::Instant::now);
+                        let (alpha, done) = fade_alpha(t0.elapsed().as_millis() as u64, ENTER_FADE_MS, true);
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                        if done {
+                            st.fade = None;
+                            st.fade_ticker = None;
+                            if let Some(cb) = st.on_fade_in_done {
+                                return FadeDone::ShowToast(cb);
+                            }
+                        }
+                        FadeDone::None
+                    }
+                    FadeKind::OutForInstall { path, started } => {
+                        let t0 = *started.get_or_insert_with(std::time::Instant::now);
+                        let (alpha, done) = fade_alpha(t0.elapsed().as_millis() as u64, EXIT_FADE_MS, false);
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                        if done {
+                            let p = path.clone();
+                            let cb = st.on_install_update;
+                            st.fade = None;
+                            st.fade_ticker = None;
+                            return FadeDone::Install(cb, p);
+                        }
+                        FadeDone::None
+                    }
+                }
+            });
+            match done_action {
+                FadeDone::None => {}
+                FadeDone::ShowToast(cb) => cb(hwnd),
+                FadeDone::Install(installer_cb, path) => {
+                    ShowWindow(hwnd, SW_HIDE);
+                    if let Err(err) = installer_cb(&path) {
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                        ShowWindow(hwnd, SW_SHOW);
+                        OPT_STATE.with(|s| {
+                            if let Ok(mut b) = s.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.update_note_lines.clear();
+                                    st.update = UpdateStatus::Error(err);
+                                    resize_options_window(st, 0.0);
+                                }
+                            }
+                        });
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
+            let fading_out = OPT_STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| matches!(st.fade, Some(FadeKind::OutForInstall { .. }))))
+                    .unwrap_or(false)
+            });
+            if fading_out {
+                return 0;
+            }
             let raw_x = loword_i32(lparam) as f32;
             let raw_y = hiword_i32(lparam) as f32;
 
@@ -2213,17 +2814,47 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let Ok(mut b) = s.try_borrow_mut() else { return (ClickAction::None, None) };
                 let Some(st) = b.as_mut() else { return (ClickAction::None, None) };
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let hit = hit_test(st.cfg.hotkey_enabled, st.info_rect, st.extra_h, raw_x * inv, raw_y * inv);
+                let hit = hit_test(
+                    st.tab,
+                    st.cfg.hotkey_enabled,
+                    st.info_rect,
+                    st.extra_h,
+                    raw_x * inv,
+                    raw_y * inv,
+                );
 
+                let hit_target = match hit {
+                    Some(HitId::CaptureHotkeyBox) => Some(RecordTarget::GlobalCapture),
+                    Some(HitId::MultiHotkeyBox) => Some(RecordTarget::GlobalMulti),
+                    Some(HitId::ToolbarHotkeyBox(a)) => Some(RecordTarget::Toolbar(a)),
+                    _ => None,
+                };
                 let mut rec_change = None;
-                if hit != Some(HitId::HotkeyBox) && st.recording_hotkey {
-                    rec_change = set_recording(st, false).map(|f| (f, false));
+                if hit_target.is_none() && st.recording.is_some() {
+                    rec_change = set_recording(st, None).map(|f| (f, false));
                 }
                 if hit != Some(HitId::InfoPrioritize) && st.info_pinned {
                     st.info_pinned = false;
                 }
 
                 let act = match hit {
+                    Some(HitId::TabGeneral) => {
+                        if st.tab != PrefsTab::General {
+                            st.tab = PrefsTab::General;
+                            st.shortcut_note = None;
+                            resize_options_window(st, st.update_extra_h);
+                        }
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::TabShortcuts) => {
+                        if st.tab != PrefsTab::Shortcuts {
+                            st.tab = PrefsTab::Shortcuts;
+                            st.info_pinned = false;
+                            st.shortcut_note = None;
+                            resize_options_window(st, 0.0);
+                        }
+                        ClickAction::Repaint
+                    }
                     Some(HitId::ToggleNotify) => {
                         st.cfg.show_notifications = !st.cfg.show_notifications;
                         st.animating = true;
@@ -2260,12 +2891,38 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     Some(HitId::ToggleHotkey) => {
                         st.cfg.hotkey_enabled = !st.cfg.hotkey_enabled;
+                        st.shortcut_note = None;
                         st.animating = true;
                         ClickAction::Repaint
                     }
-                    Some(HitId::HotkeyBox) => {
-                        let next = !st.recording_hotkey;
-                        rec_change = set_recording(st, next).map(|f| (f, next));
+                    Some(HitId::ToggleMultiHotkey) => {
+                        if st.cfg.multi_hotkey_enabled {
+                            st.cfg.multi_hotkey_enabled = false;
+                            st.shortcut_note = None;
+                        } else if st.cfg.multi_hotkey_vk == 0 {
+                            rec_change = set_recording(st, Some(RecordTarget::GlobalMulti)).map(|f| (f, true));
+                            st.shortcut_note = Some("Press a key combo to enable Multi-screenshot".into());
+                        } else {
+                            st.cfg.multi_hotkey_enabled = true;
+                            st.shortcut_note = None;
+                        }
+                        st.animating = true;
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::CaptureHotkeyBox)
+                    | Some(HitId::MultiHotkeyBox)
+                    | Some(HitId::ToolbarHotkeyBox(_)) => {
+                        let next = if st.recording == hit_target { None } else { hit_target };
+                        let next_on = next.is_some();
+                        rec_change = set_recording(st, next).map(|f| (f, next_on));
+                        if next_on {
+                            st.shortcut_note = None;
+                        }
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::BtnResetShortcuts) => {
+                        st.cfg.toolbar_shortcuts.reset_defaults();
+                        st.shortcut_note = Some("Toolbar defaults restored (Copy & Save only)".into());
                         ClickAction::Repaint
                     }
                     Some(HitId::BrowseDir) => ClickAction::BrowseDir,
@@ -2288,6 +2945,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     Some(HitId::BtnUpdate) => match st.update.clone() {
                         UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
                             st.update_note_lines.clear();
+                            st.update_extra_h = 0.0;
                             st.update = UpdateStatus::Checking;
                             resize_options_window(st, 0.0);
                             ClickAction::CheckUpdate
@@ -2358,7 +3016,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let cb = OPT_STATE.with(|s| {
                         let mut b = s.try_borrow_mut().ok()?;
                         let st = b.as_mut()?;
-                        set_recording(st, false)
+                        set_recording(st, None)
                     });
                     if let Some(f) = cb {
                         f(false);
@@ -2366,10 +3024,23 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     InvalidateRect(hwnd, ptr::null(), 0);
                     return 0;
                 }
+                if vk == VK_BACK || vk == VK_DELETE {
+                    clear_recording_target();
+                    return 0;
+                }
                 if is_modifier_vk(vk) {
                     return 0;
                 }
                 capture_hotkey_key(vk);
+                return 0;
+            }
+            let fading_out = OPT_STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| matches!(st.fade, Some(FadeKind::OutForInstall { .. }))))
+                    .unwrap_or(false)
+            });
+            if fading_out {
                 return 0;
             }
             if vk == VK_ESCAPE as u32 {
@@ -2393,7 +3064,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let cb = OPT_STATE.with(|s| {
                 let mut b = s.try_borrow_mut().ok()?;
                 let st = b.as_mut()?;
-                set_recording(st, false)
+                set_recording(st, None)
             });
             if let Some(f) = cb {
                 f(false);
@@ -2402,7 +3073,15 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_CLOSE => {
-            DestroyWindow(hwnd);
+            let fading_out = OPT_STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| matches!(st.fade, Some(FadeKind::OutForInstall { .. }))))
+                    .unwrap_or(false)
+            });
+            if !fading_out {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -2430,6 +3109,53 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     }
 }
 
+pub(crate) fn verify_layered_fade(hinst: HINSTANCE) -> Result<String, String> {
+    unsafe {
+        let cname = wide("STATIC");
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_LAYERED,
+            cname.as_ptr(),
+            ptr::null(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            0,
+            0,
+            120,
+            80,
+            0,
+            0,
+            hinst,
+            ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            return Err("layered fade probe window creation failed".into());
+        }
+        let has_layered = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED as isize) != 0;
+        let ok_init = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != 0;
+        let ok_mid = SetLayeredWindowAttributes(hwnd, 0, 128, LWA_ALPHA) != 0;
+        let ok_zero = SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) != 0;
+        let ticker = VsyncTicker::start(hwnd, WM_APP_FADE);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        let mut msg = MSG::default();
+        let mut fade_msgs = 0u32;
+        while std::time::Instant::now() < deadline {
+            while PeekMessageW(&mut msg, hwnd, WM_APP_FADE, WM_APP_FADE, PM_REMOVE) != 0 {
+                ticker.ack();
+                fade_msgs = fade_msgs.saturating_add(1);
+            }
+            Sleep(2);
+        }
+        drop(ticker);
+        DestroyWindow(hwnd);
+        if !has_layered || !ok_init || !ok_mid || !ok_zero || fade_msgs < 4 {
+            return Err(format!(
+                "layered fade probe failed: layered={} alpha=({},{},{}) fade_msgs={}",
+                has_layered, ok_init, ok_mid, ok_zero, fade_msgs
+            ));
+        }
+        Ok(format!("layered={} fade_msgs={}", has_layered, fade_msgs))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,33 +3169,49 @@ mod tests {
     #[test]
     fn hit_test_matches_all_controls_and_respects_disabled_hotkey() {
         let info = INFO_ICON_FALLBACK;
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 120.0), Some(HitId::ToggleNotify));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 158.0), Some(HitId::ToggleKeepSel));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 196.0), Some(HitId::ToggleCursor));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 234.0), Some(HitId::ToggleAutostart));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 272.0), Some(HitId::TogglePrioritize));
-        assert_eq!(hit_test(true, info, 0.0, 190.0, 272.0), Some(HitId::InfoPrioritize));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 310.0), Some(HitId::ToggleAutoCloseShotSet));
-        assert_eq!(hit_test(true, info, 0.0, 100.0, 393.0), Some(HitId::ToggleHotkey));
-        assert_eq!(hit_test(true, info, 0.0, 410.0, 393.0), Some(HitId::HotkeyBox));
-        assert_eq!(hit_test(false, info, 0.0, 410.0, 393.0), None);
-        assert_eq!(hit_test(true, info, 0.0, 386.0, 486.0), Some(HitId::ResetDir));
-        assert_eq!(hit_test(true, info, 0.0, 462.0, 486.0), Some(HitId::BrowseDir));
-        assert_eq!(hit_test(true, info, 0.0, 348.0, 565.0), Some(HitId::FmtPng));
-        assert_eq!(hit_test(true, info, 0.0, 408.0, 565.0), Some(HitId::FmtJpg));
-        assert_eq!(hit_test(true, info, 0.0, 468.0, 565.0), Some(HitId::FmtBmp));
-        assert_eq!(hit_test(true, info, 0.0, 440.0, 650.0), Some(HitId::BtnUpdate));
-        assert_eq!(hit_test(true, info, 0.0, 365.0, 721.0), Some(HitId::BtnCancel));
-        assert_eq!(hit_test(true, info, 0.0, 466.0, 721.0), Some(HitId::BtnSave));
-        assert_eq!(hit_test(true, info, 80.0, 365.0, 801.0), Some(HitId::BtnCancel));
-        assert_eq!(hit_test(true, info, 80.0, 466.0, 801.0), Some(HitId::BtnSave));
-        assert_eq!(hit_test(true, info, 0.0, 12.0, 12.0), None);
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 120.0, 95.0), Some(HitId::TabGeneral));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 390.0, 95.0), Some(HitId::TabShortcuts));
+
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 162.0), Some(HitId::ToggleNotify));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 200.0), Some(HitId::ToggleKeepSel));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 238.0), Some(HitId::ToggleCursor));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 276.0), Some(HitId::ToggleAutostart));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 314.0), Some(HitId::TogglePrioritize));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 190.0, 314.0), Some(HitId::InfoPrioritize));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 352.0), Some(HitId::ToggleAutoCloseShotSet));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 386.0, 438.0), Some(HitId::ResetDir));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 462.0, 438.0), Some(HitId::BrowseDir));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 348.0, 517.0), Some(HitId::FmtPng));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 408.0, 517.0), Some(HitId::FmtJpg));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 468.0, 517.0), Some(HitId::FmtBmp));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 440.0, 604.0), Some(HitId::BtnUpdate));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 365.0, 675.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 466.0, 675.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 80.0, 365.0, 755.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 80.0, 466.0, 755.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 12.0, 12.0), None);
+
+        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 100.0, 167.0), Some(HitId::ToggleHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 410.0, 167.0), Some(HitId::CaptureHotkeyBox));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, false, info, 0.0, 410.0, 167.0), None);
+        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 100.0, 213.0), Some(HitId::ToggleMultiHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, false, info, 0.0, 410.0, 213.0), Some(HitId::MultiHotkeyBox));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 460.0, 260.0), Some(HitId::BtnResetShortcuts));
+        for action in ToolbarAction::ALL {
+            let b = sc_toolbar_box(action);
+            assert_eq!(
+                hit_test(PrefsTab::Shortcuts, true, info, 0.0, b.x + b.w * 0.5, b.y + b.h * 0.5),
+                Some(HitId::ToolbarHotkeyBox(action))
+            );
+        }
     }
 
     #[test]
     fn right_rail_controls_align_cleanly() {
         assert_eq!((TOGGLE_X + TOGGLE_W) as i32, INNER_R as i32);
-        assert_eq!((HK_BOX.x + HK_BOX.w) as i32, INNER_R as i32);
+        assert_eq!((SC_CAP_BOX.x + SC_CAP_BOX.w) as i32, INNER_R as i32);
+        assert_eq!((SC_MULTI_BOX.x + SC_MULTI_BOX.w) as i32, INNER_R as i32);
+        assert_eq!((BTN_RESET_SHORTCUTS.x + BTN_RESET_SHORTCUTS.w) as i32, (CARD_X + CARD_W) as i32);
         assert_eq!((BTN_BROWSE.x + BTN_BROWSE.w) as i32, INNER_R as i32);
         assert_eq!((FMT_TRACK.x + FMT_TRACK.w) as i32, INNER_R as i32);
         assert_eq!((BTN_UPDATE.x + BTN_UPDATE.w) as i32, INNER_R as i32);
@@ -2486,5 +3228,18 @@ mod tests {
             assert!(TOAST_ANCHOR_BOTTOM < BTN_CANCEL_BASE.y);
             assert!(TOAST_ANCHOR_BOTTOM < BTN_SAVE_BASE.y);
         }
+    }
+
+    #[test]
+    fn fade_alpha_is_smooth_for_open_and_close() {
+        assert_eq!(fade_alpha(0, ENTER_FADE_MS, true), (0, false));
+        let in_mid = fade_alpha(ENTER_FADE_MS / 2, ENTER_FADE_MS, true).0;
+        assert!(in_mid > 180 && in_mid < 255, "fade-in midpoint={}", in_mid);
+        assert_eq!(fade_alpha(ENTER_FADE_MS, ENTER_FADE_MS, true), (255, true));
+
+        assert_eq!(fade_alpha(0, EXIT_FADE_MS, false), (255, false));
+        let out_early = fade_alpha(EXIT_FADE_MS / 5, EXIT_FADE_MS, false).0;
+        assert!(out_early > 240, "fade-out should ease in gently, got {}", out_early);
+        assert_eq!(fade_alpha(EXIT_FADE_MS, EXIT_FADE_MS, false), (0, true));
     }
 }

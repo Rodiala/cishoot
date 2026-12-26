@@ -28,6 +28,7 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_NAME: &str = "Cishot";
 const TASK_NAME: &str = "Cishot";
 const HOTKEY_ID: i32 = 1;
+const MULTI_HOTKEY_ID: i32 = 2;
 const TRAY_ID: u32 = 1;
 const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
 const WM_KEYUP_U: usize = WM_KEYUP as usize;
@@ -37,9 +38,14 @@ static HK_ENABLED: AtomicBool = AtomicBool::new(false);
 static HK_MODS: AtomicU32 = AtomicU32::new(0);
 static HK_VK: AtomicU32 = AtomicU32::new(0);
 static HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static MULTI_HK_ENABLED: AtomicBool = AtomicBool::new(false);
+static MULTI_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static MULTI_HK_VK: AtomicU32 = AtomicU32::new(0);
+static MULTI_HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
 static HK_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 const IDM_CAPTURE: usize = 1001;
+const IDM_MULTI_CAPTURE: usize = 1004;
 const IDM_SHOW_SET: usize = 1003;
 const IDM_OPTIONS: usize = 1002;
 const IDM_EXIT: usize = 1099;
@@ -51,6 +57,7 @@ thread_local! {
     static HINSTANCE_GLOBAL: Cell<HINSTANCE> = const { Cell::new(0) };
     static KB_HOOK: Cell<isize> = const { Cell::new(0) };
     static INSTANCE_MUTEX: Cell<isize> = const { Cell::new(0) };
+    static PENDING_UPDATE_TOAST: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn main_hwnd() -> HWND { MAIN_HWND.with(|c| c.get()) }
@@ -146,7 +153,7 @@ fn on_strip_new_capture() {
     unsafe {
         let hwnd = main_hwnd();
         if hwnd != 0 {
-            PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
+            PostMessageW(hwnd, WM_APP_CAPTURE, 1, 0);
         }
     }
 }
@@ -523,14 +530,19 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let enabled = HK_ENABLED.load(Ordering::Relaxed);
         let hk_vk = HK_VK.load(Ordering::Relaxed);
         let hk_mods = HK_MODS.load(Ordering::Relaxed);
+        let m_enabled = MULTI_HK_ENABLED.load(Ordering::Relaxed);
+        let m_vk = MULTI_HK_VK.load(Ordering::Relaxed);
+        let m_mods = MULTI_HK_MODS.load(Ordering::Relaxed);
 
         if wparam == WM_KEYUP_U || wparam == WM_SYSKEYUP_U {
             if kb.vkCode == hk_vk && HK_SWALLOWED.swap(false, Ordering::Relaxed) {
                 return 1;
             }
+            if kb.vkCode == m_vk && MULTI_HK_SWALLOWED.swap(false, Ordering::Relaxed) {
+                return 1;
+            }
         } else if (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize)
-            && enabled
-            && kb.vkCode == hk_vk
+            && ((enabled && kb.vkCode == hk_vk) || (m_enabled && kb.vkCode == m_vk))
         {
             let mut mods = 0u32;
             if (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
@@ -542,19 +554,16 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 mods |= MOD_WIN;
             }
             let hwnd = main_hwnd();
-            if hwnd != 0
-                && hotkey_should_capture(
-                    enabled,
-                    hk_mods,
-                    hk_vk,
-                    options::is_recording_hotkey(),
-                    overlay::is_overlay_open(),
-                    kb.vkCode,
-                    mods,
-                )
-            {
+            let rec = options::is_recording_hotkey();
+            let open = overlay::is_overlay_open();
+            if hwnd != 0 && hotkey_should_capture(enabled, hk_mods, hk_vk, rec, open, kb.vkCode, mods) {
                 HK_SWALLOWED.store(true, Ordering::Relaxed);
                 PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
+                return 1;
+            }
+            if hwnd != 0 && hotkey_should_capture(m_enabled, m_mods, m_vk, rec, open, kb.vkCode, mods) {
+                MULTI_HK_SWALLOWED.store(true, Ordering::Relaxed);
+                PostMessageW(hwnd, WM_APP_CAPTURE, 1, 0);
                 return 1;
             }
         }
@@ -562,30 +571,55 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     CallNextHookEx(kb_hook(), code, wparam, lparam)
 }
 
-unsafe fn apply_hotkey(hwnd: HWND, cfg: &Config) -> bool {
+unsafe fn apply_hotkey(hwnd: HWND, cfg: &Config) -> (bool, bool) {
     UnregisterHotKey(hwnd, HOTKEY_ID);
+    UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
     let prev_hook = kb_hook();
     if prev_hook != 0 {
         UnhookWindowsHookEx(prev_hook);
         set_kb_hook(0);
     }
+    let multi_active = cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0 && cfg.multi_hotkey_vk < 256;
+    let duplicate = cfg.hotkey_enabled
+        && multi_active
+        && cfg.hotkey_vk == cfg.multi_hotkey_vk
+        && (cfg.hotkey_mods & MOD_MASK) == (cfg.multi_hotkey_mods & MOD_MASK);
+    let multi_eff = multi_active && !duplicate;
+
     HK_SWALLOWED.store(false, Ordering::Relaxed);
     HK_ENABLED.store(cfg.hotkey_enabled, Ordering::Relaxed);
     HK_MODS.store(cfg.hotkey_mods & MOD_MASK, Ordering::Relaxed);
     HK_VK.store(cfg.hotkey_vk, Ordering::Relaxed);
+    MULTI_HK_SWALLOWED.store(false, Ordering::Relaxed);
+    MULTI_HK_ENABLED.store(multi_eff, Ordering::Relaxed);
+    MULTI_HK_MODS.store(cfg.multi_hotkey_mods & MOD_MASK, Ordering::Relaxed);
+    MULTI_HK_VK.store(cfg.multi_hotkey_vk, Ordering::Relaxed);
     HK_PRIORITIZE.store(cfg.prioritize_screenshot, Ordering::Relaxed);
-    if !cfg.hotkey_enabled {
-        return true;
+
+    if !cfg.hotkey_enabled && !multi_eff {
+        return (true, !duplicate);
     }
     // Low-level hook runs before RegisterHotKey and eats the key so no app can steal priority
     let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0);
     set_kb_hook(hook);
-    let reg_ok = if !options::is_recording_hotkey() {
-        RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk) != 0
+    let cap_ok = if !cfg.hotkey_enabled {
+        true
+    } else if !options::is_recording_hotkey() {
+        (RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk) != 0) || hook != 0
     } else {
         true
     };
-    reg_ok || hook != 0
+    let multi_ok = if duplicate {
+        false
+    } else if !multi_eff {
+        true
+    } else if !options::is_recording_hotkey() {
+        (RegisterHotKey(hwnd, MULTI_HOTKEY_ID, cfg.multi_hotkey_mods | MOD_NOREPEAT, cfg.multi_hotkey_vk) != 0)
+            || hook != 0
+    } else {
+        true
+    };
+    (cap_ok, multi_ok)
 }
 
 fn on_recording_changed(recording: bool) {
@@ -598,16 +632,51 @@ fn on_recording_changed(recording: bool) {
         if recording {
             // Only release RegisterHotKey while recording; KB_HOOK stays active & passes through
             UnregisterHotKey(hwnd, HOTKEY_ID);
-        } else if cfg.hotkey_enabled {
-            let _ = RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk);
-            if kb_hook() == 0 {
+            UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+        } else {
+            let multi_active = cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0 && cfg.multi_hotkey_vk < 256;
+            if cfg.hotkey_enabled {
+                let _ = RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk);
+            }
+            if multi_active {
+                let _ = RegisterHotKey(hwnd, MULTI_HOTKEY_ID, cfg.multi_hotkey_mods | MOD_NOREPEAT, cfg.multi_hotkey_vk);
+            }
+            if (cfg.hotkey_enabled || multi_active) && kb_hook() == 0 {
                 set_kb_hook(SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0));
             }
         }
     }
 }
 
+unsafe fn show_pending_update_toast(opts_hwnd: HWND) {
+    let Some(from_ver) = PENDING_UPDATE_TOAST.with(|c| c.borrow_mut().take()) else {
+        return;
+    };
+    let main = main_hwnd();
+    let use_opts = opts_hwnd != 0 && IsWindow(opts_hwnd) != 0;
+    let owner = if use_opts { opts_hwnd } else { main };
+    let anchor = use_opts.then_some(toast::ToastAnchor {
+        owner: opts_hwnd,
+        client_right_x: options::TOAST_ANCHOR_RIGHT,
+        client_bottom_y: options::TOAST_ANCHOR_BOTTOM,
+    });
+    if !toast::show_update_toast(app_hinst(), owner, &from_ver, updater::CURRENT_VERSION, anchor) {
+        notify_balloon_raw(
+            "Update successful".into(),
+            format!("Updated from v{} to v{}", from_ver, updater::CURRENT_VERSION),
+            NIIF_INFO,
+        );
+    }
+}
+
+fn on_options_post_update_ready(opts_hwnd: HWND) {
+    unsafe {
+        show_pending_update_toast(opts_hwnd);
+    }
+}
+
 fn on_options_closed() {
+    PENDING_UPDATE_TOAST.with(|c| *c.borrow_mut() = None);
     unsafe {
         let hwnd = main_hwnd();
         if hwnd != 0 {
@@ -641,22 +710,39 @@ fn on_options_applied(incoming_cfg: Config, autostart: bool) {
 
         let hk_changed = old_cfg.hotkey_enabled != new_cfg.hotkey_enabled
             || old_cfg.hotkey_mods != new_cfg.hotkey_mods
-            || old_cfg.hotkey_vk != new_cfg.hotkey_vk;
+            || old_cfg.hotkey_vk != new_cfg.hotkey_vk
+            || old_cfg.multi_hotkey_enabled != new_cfg.multi_hotkey_enabled
+            || old_cfg.multi_hotkey_mods != new_cfg.multi_hotkey_mods
+            || old_cfg.multi_hotkey_vk != new_cfg.multi_hotkey_vk;
 
-        if hk_changed && !apply_hotkey(hwnd, &new_cfg) {
-            let conflict_name = format_hotkey(new_cfg.hotkey_mods, new_cfg.hotkey_vk);
-            new_cfg.hotkey_enabled = old_cfg.hotkey_enabled;
-            new_cfg.hotkey_mods = old_cfg.hotkey_mods;
-            new_cfg.hotkey_vk = old_cfg.hotkey_vk;
-            let _ = apply_hotkey(hwnd, &new_cfg);
-            notify_balloon_raw(
-                "Cishot hotkey conflict".into(),
-                format!(
-                    "{} is already used by another app (e.g. Lightshot/Snipaste). Previous hotkey kept.",
-                    conflict_name
-                ),
-                NIIF_WARNING,
-            );
+        if hk_changed {
+            let (cap_ok, multi_ok) = apply_hotkey(hwnd, &new_cfg);
+            if !cap_ok || !multi_ok {
+                let conflict_name = if !cap_ok {
+                    format_hotkey(new_cfg.hotkey_mods, new_cfg.hotkey_vk)
+                } else {
+                    format_hotkey(new_cfg.multi_hotkey_mods, new_cfg.multi_hotkey_vk)
+                };
+                if !cap_ok {
+                    new_cfg.hotkey_enabled = old_cfg.hotkey_enabled;
+                    new_cfg.hotkey_mods = old_cfg.hotkey_mods;
+                    new_cfg.hotkey_vk = old_cfg.hotkey_vk;
+                }
+                if !multi_ok {
+                    new_cfg.multi_hotkey_enabled = old_cfg.multi_hotkey_enabled;
+                    new_cfg.multi_hotkey_mods = old_cfg.multi_hotkey_mods;
+                    new_cfg.multi_hotkey_vk = old_cfg.multi_hotkey_vk;
+                }
+                let _ = apply_hotkey(hwnd, &new_cfg);
+                notify_balloon_raw(
+                    "Cishot hotkey conflict".into(),
+                    format!(
+                        "{} is already in use or conflicts with another global shortcut. Previous hotkey kept.",
+                        conflict_name
+                    ),
+                    NIIF_WARNING,
+                );
+            }
         }
 
         let need_elevate = prio_changed && new_cfg.prioritize_screenshot && !is_process_elevated();
@@ -690,7 +776,7 @@ fn on_options_applied(incoming_cfg: Config, autostart: bool) {
     }
 }
 
-unsafe fn start_capture(hwnd: HWND) {
+unsafe fn start_capture(hwnd: HWND, multi_mode: bool) {
     if overlay::is_overlay_open() {
         return;
     }
@@ -708,6 +794,8 @@ unsafe fn start_capture(hwnd: HWND) {
         marker_size: cfg.marker_size,
         instruction_size: cfg.instruction_size,
         set_count: strip::snapshot_count(),
+        multi_mode,
+        toolbar_shortcuts: cfg.toolbar_shortcuts.clone(),
         on_selection_saved,
         on_color_changed,
         on_text_size_changed,
@@ -720,11 +808,12 @@ unsafe fn start_capture(hwnd: HWND) {
     overlay::start_capture_overlay(app_hinst(), hwnd, opts, notify_balloon);
 }
 
-unsafe fn open_options_dialog(hwnd: HWND) -> HWND {
+unsafe fn open_options_dialog(hwnd: HWND, post_update_fade: bool) -> HWND {
     let cfg = get_config();
     if !cfg.prioritize_screenshot {
-        // Suspend global hotkey while Options is open when priority mode is off
+        // Suspend global hotkeys while Options is open when priority mode is off
         UnregisterHotKey(hwnd, HOTKEY_ID);
+        UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
         let prev_hook = kb_hook();
         if prev_hook != 0 {
             UnhookWindowsHookEx(prev_hook);
@@ -736,10 +825,12 @@ unsafe fn open_options_dialog(hwnd: HWND) -> HWND {
         hwnd,
         cfg,
         autostart_enabled(),
+        post_update_fade,
         options::OptionsCallbacks {
             on_apply: on_options_applied,
             on_recording_changed,
             on_install_update,
+            on_fade_in_done: post_update_fade.then_some(on_options_post_update_ready),
             on_close: on_options_closed,
         },
     )
@@ -758,7 +849,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         "Take screenshot".into()
     };
 
+    let multi_label = if cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0 {
+        format!("Multi-screenshot\t{}", format_hotkey(cfg.multi_hotkey_mods, cfg.multi_hotkey_vk))
+    } else {
+        "Multi-screenshot".into()
+    };
+
     AppendMenuW(menu, MF_STRING, IDM_CAPTURE, wide(&cap_label).as_ptr());
+    AppendMenuW(menu, MF_STRING, IDM_MULTI_CAPTURE, wide(&multi_label).as_ptr());
     SetMenuDefaultItem(menu, IDM_CAPTURE as u32, 0);
     let set_count = strip::snapshot_count();
     if set_count > 0 {
@@ -787,11 +885,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         IDM_CAPTURE => {
             PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
         }
+        IDM_MULTI_CAPTURE => {
+            PostMessageW(hwnd, WM_APP_CAPTURE, 1, 0);
+        }
         IDM_SHOW_SET => {
             strip::show_if_nonempty();
         }
         IDM_OPTIONS => {
-            let _ = open_options_dialog(hwnd);
+            let _ = open_options_dialog(hwnd, false);
         }
         IDM_EXIT => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -803,13 +904,17 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            if wparam as i32 == HOTKEY_ID && !options::is_recording_hotkey() {
-                start_capture(hwnd);
+            if !options::is_recording_hotkey() {
+                if wparam as i32 == HOTKEY_ID {
+                    start_capture(hwnd, false);
+                } else if wparam as i32 == MULTI_HOTKEY_ID {
+                    start_capture(hwnd, true);
+                }
             }
             0
         }
         WM_APP_CAPTURE => {
-            start_capture(hwnd);
+            start_capture(hwnd, wparam != 0);
             0
         }
         WM_TRAYICON => {
@@ -828,6 +933,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_DESTROY => {
             strip::destroy_strip();
             UnregisterHotKey(hwnd, HOTKEY_ID);
+            UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
             let prev_hook = kb_hook();
             if prev_hook != 0 {
                 UnhookWindowsHookEx(prev_hook);
@@ -1084,23 +1190,24 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
                         GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
                         GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
                     }
+                    let kv = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect();
                     let row_a = [
-                        crate::overlay::TooltipSpec { label: "Copy", keys: &["Ctrl", "C"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Save", keys: &["Ctrl", "S"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Close", keys: &["Esc"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Undo", keys: &["Ctrl", "Z"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Rectangle", keys: &[], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Copy", keys: kv(&["Ctrl", "C"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Save", keys: kv(&["Ctrl", "S"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Close", keys: kv(&["Esc"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Undo", keys: kv(&["Ctrl", "Z"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Rectangle", keys: Vec::new(), swatch: None },
                     ];
                     let row_b = [
-                        crate::overlay::TooltipSpec { label: "Decrease size", keys: &["Ctrl", "−"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Increase size", keys: &["Ctrl", "+"], swatch: None },
-                        crate::overlay::TooltipSpec { label: "Color", keys: &[], swatch: Some(0xFFFF_3B30) },
-                        crate::overlay::TooltipSpec { label: "White", keys: &[], swatch: Some(0xFFFF_FFFF) },
+                        crate::overlay::TooltipSpec { label: "Decrease size", keys: kv(&["Ctrl", "−"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Increase size", keys: kv(&["Ctrl", "+"]), swatch: None },
+                        crate::overlay::TooltipSpec { label: "Color", keys: Vec::new(), swatch: Some(0xFFFF_3B30) },
+                        crate::overlay::TooltipSpec { label: "White", keys: Vec::new(), swatch: Some(0xFFFF_FFFF) },
                     ];
                     let tt_fonts = crate::overlay::TooltipFonts { label: font, key: key_font, fmt };
                     let draw_row = |specs: &[crate::overlay::TooltipSpec], y: i32, hint: i32| {
                         let mut x = 24;
-                        for &spec in specs {
+                        for spec in specs {
                             let (tw, th) = crate::overlay::measure_tooltip_on_graphics(g, font, key_font, fmt, spec, hint);
                             crate::overlay::draw_tooltip_pill(g, tt_fonts, RECT::new(x, y, x + tw, y + th), spec, 1.0, hint);
                             x += tw + 16;
@@ -1149,6 +1256,9 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let opt_updated_path = std::env::temp_dir().join("cishot_options_updated_preview.png");
         options::render_options_updated_preview(&opt_updated_path.to_string_lossy(), &preview_cfg, "0.2.4", updater::CURRENT_VERSION, 1.25)?;
         lines.push(format!("OPTIONS_UPDATED_PREVIEW OK: {}", opt_updated_path.to_string_lossy()));
+        let opt_sc_path = std::env::temp_dir().join("cishot_options_shortcuts_preview.png");
+        options::render_options_shortcuts_preview(&opt_sc_path.to_string_lossy(), &preview_cfg, 1.25)?;
+        lines.push(format!("OPTIONS_SHORTCUTS_PREVIEW OK: {}", opt_sc_path.to_string_lossy()));
         let tb_path = std::env::temp_dir().join("cishot_toolbar_preview.png");
         overlay::render_toolbar_preview(&tb_path.to_string_lossy())?;
         lines.push(format!("TOOLBAR_PREVIEW OK: {}", tb_path.to_string_lossy()));
@@ -1163,6 +1273,8 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         lines.push(format!("UPDATE_TOAST_PREVIEW OK: {}", toast_path.to_string_lossy()));
         let live_toast = toast::verify_live_toast(app_hinst(), owner_hwnd, "0.2.4", updater::CURRENT_VERSION)?;
         lines.push(format!("UPDATE_TOAST_LIVE OK: {}", live_toast));
+        let fade_ok = options::verify_layered_fade(app_hinst())?;
+        lines.push(format!("OPTIONS_FADE_PROBE OK: {}", fade_ok));
     }
 
     lines.push(format!(
@@ -1178,6 +1290,7 @@ fn main() {
     let selftest = std::env::args().any(|a| a == "--selftest");
     let no_elevate = std::env::args().any(|a| a == "--no-elevate");
     let restart = std::env::args().any(|a| a == "--restart");
+    let first_run = !selftest && !config::has_existing_config();
     let cfg = if selftest { Config::default() } else { load_config() };
     unsafe {
         // Self-elevate only when "Prioritize screenshot" is enabled
@@ -1330,44 +1443,55 @@ fn main() {
         set_tray_icon(icon);
         add_tray_icon(hwnd, icon, &cfg);
 
-        if cfg.hotkey_enabled {
-            let ok = apply_hotkey(hwnd, &cfg);
-            let hk_name = format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk);
-            if ok {
-                notify_balloon(
-                    "Cishot ready".into(),
-                    format!("Press {} to capture all monitors. Reliable DIB+PNG clipboard enabled.", hk_name),
-                    NIIF_INFO,
-                );
-            } else {
+        let post_update_from = cfg
+            .pending_update_from
+            .clone()
+            .filter(|v| !v.is_empty() && v != updater::CURRENT_VERSION);
+
+        if cfg.hotkey_enabled || (cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0) {
+            let (cap_ok, multi_ok) = apply_hotkey(hwnd, &cfg);
+            if !cap_ok {
+                let hk_name = format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk);
                 notify_balloon_raw(
                     "Cishot hotkey conflict".into(),
                     format!("{} is busy (e.g. Lightshot/Snipaste). Open Tray > Options... to pick another hotkey.", hk_name),
                     NIIF_WARNING,
                 );
+            } else if !multi_ok {
+                let hk_name = format_hotkey(cfg.multi_hotkey_mods, cfg.multi_hotkey_vk);
+                notify_balloon_raw(
+                    "Cishot multi hotkey conflict".into(),
+                    format!("{} is busy or matches the capture hotkey. Open Tray > Options... to pick another.", hk_name),
+                    NIIF_WARNING,
+                );
+            } else if post_update_from.is_none() && !first_run && cfg.hotkey_enabled {
+                let hk_name = format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk);
+                notify_balloon(
+                    "Cishot ready".into(),
+                    format!("Press {} to capture all monitors. Reliable DIB+PNG clipboard enabled.", hk_name),
+                    NIIF_INFO,
+                );
             }
         }
 
-        if let Some(from_ver) = cfg.pending_update_from.clone() {
+        if first_run {
+            persist_config(&cfg);
+        }
+
+        if cfg.pending_update_from.is_some() {
             let mut cleared = get_config();
             cleared.pending_update_from = None;
             persist_config(&cleared);
             set_config(cleared);
-            if !from_ver.is_empty() && from_ver != updater::CURRENT_VERSION {
-                let opts_hwnd = open_options_dialog(hwnd);
-                let owner = if opts_hwnd != 0 { opts_hwnd } else { hwnd };
-                let anchor = (opts_hwnd != 0).then_some(toast::ToastAnchor {
-                    owner: opts_hwnd,
-                    client_right_x: options::TOAST_ANCHOR_RIGHT,
-                    client_bottom_y: options::TOAST_ANCHOR_BOTTOM,
-                });
-                if !toast::show_update_toast(hinst, owner, &from_ver, updater::CURRENT_VERSION, anchor) {
-                    notify_balloon_raw(
-                        "Update successful".into(),
-                        format!("Updated from v{} to v{}", from_ver, updater::CURRENT_VERSION),
-                        NIIF_INFO,
-                    );
-                }
+        }
+
+        if first_run {
+            let _ = open_options_dialog(hwnd, false);
+        } else if let Some(from_ver) = post_update_from {
+            PENDING_UPDATE_TOAST.with(|c| *c.borrow_mut() = Some(from_ver));
+            let opts_hwnd = open_options_dialog(hwnd, true);
+            if opts_hwnd == 0 {
+                show_pending_update_toast(0);
             }
         }
 

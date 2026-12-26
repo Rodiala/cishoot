@@ -53,20 +53,23 @@
 
 ## Shortcuts
 
-| Input | Action |
-| --- | --- |
-| `F1` (configurable) | Start capture |
-| `Ctrl+A` | Select entire virtual screen |
-| `Ctrl+C` / `Enter` | Copy selection to clipboard |
-| `Ctrl+S` | Save selection to folder |
-| `Ctrl+Z` | Undo last annotation |
-| `Mouse wheel` / `Ctrl +/-` | Adjust active tool size |
-| `Double-click` | Edit existing text or instruction comment |
-| `Esc` / `Right-click` | Cancel capture or close picker |
+Configure global and toolbar shortcuts under **Preferences → Shortcuts** (opens automatically on first install).
+
+| Input | Default | Action |
+| --- | --- | --- |
+| Capture screenshot | `F1` | Start single-shot capture |
+| Multi-screenshot | *off / empty* | Start multi-shot capture (`Enter` adds to Shot set) |
+| Copy | `Ctrl+C` (or `Enter`) | Copy selection to clipboard |
+| Save | `Ctrl+S` | Save selection to folder |
+| All other toolbar buttons | *empty (configurable)* | Add to set, Close, Pen, Blur, Instruction, Line, Arrow, Rectangle, Marker, Text, Color, Undo, Size −/+, Mosaic blur, Solid fill |
+| Select all | `Ctrl+A` | Select entire virtual screen |
+| Active tool size | `Mouse wheel` | Adjust active tool size |
+| Edit text/comment | `Double-click` | Edit existing text or instruction comment |
+| Emergency cancel | `Esc` / `Right-click` | Cancel capture or close picker |
 
 ## Install
 
-Download `Cishot-Setup-0.2.6.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.7.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 
