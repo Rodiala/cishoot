@@ -19,8 +19,8 @@ use crate::win32::*;
 const OPTIONS_CLASS: &str = "Cishot.Options";
 const TIMER_ANIM: usize = 2;
 
-const CLIENT_W: i32 = 540;
-const BASE_CLIENT_H: i32 = 708;
+const CLIENT_W: i32 = 660;
+const BASE_CLIENT_H: i32 = 736;
 const SUPERSAMPLE: f32 = 2.0;
 const MAX_NOTE_LINES: usize = 5;
 const NOTE_LINE_H: f32 = 16.0;
@@ -50,6 +50,9 @@ const COL_TOGGLE_OFF_HOVER: u32 = 0xFF_555568;
 const COL_KNOB: u32 = 0xFF_FFFFFF;
 const COL_KEYCAP_LIP: u32 = 0xFF_0A0A0D;
 const COL_WELL_DEEP: u32 = 0xFF_14141A;
+const COL_DANGER_BG: u32 = 0xFF_3A181B;
+const COL_DANGER_BORDER: u32 = 0xFF_7F2930;
+const COL_DANGER_TEXT: u32 = 0xFF_FCA5A5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PrefsTab {
@@ -61,6 +64,7 @@ enum PrefsTab {
 enum RecordTarget {
     GlobalCapture,
     GlobalMulti,
+    GlobalScroll,
     Toolbar(ToolbarAction),
 }
 
@@ -77,10 +81,16 @@ enum HitId {
     InfoPrioritize,
     ToggleHotkey,
     CaptureHotkeyBox,
+    ClearCaptureHotkey,
     ToggleMultiHotkey,
     MultiHotkeyBox,
+    ClearMultiHotkey,
+    ToggleScrollHotkey,
+    ScrollHotkeyBox,
+    ClearScrollHotkey,
     BtnResetShortcuts,
     ToolbarHotkeyBox(ToolbarAction),
+    ClearToolbarHotkey(ToolbarAction),
     BrowseDir,
     ResetDir,
     FmtPng,
@@ -168,74 +178,84 @@ impl RectFBox {
     }
 }
 
-// Strict 4px logical grid (single window, shared x=40..500 inner rail, x=24..516 outer rail)
+// Strict 4px logical grid (shared x=40..620 inner rail, x=24..636 outer rail)
 const MARGIN_X: f32 = 24.0;
 const CARD_X: f32 = MARGIN_X;
-const CARD_W: f32 = (CLIENT_W as f32) - MARGIN_X * 2.0; // 492
+const CARD_W: f32 = (CLIENT_W as f32) - MARGIN_X * 2.0; // 612
 const INNER_L: f32 = CARD_X + 16.0; // 40
-const INNER_R: f32 = CARD_X + CARD_W - 16.0; // 500
-const INNER_W: f32 = INNER_R - INNER_L; // 460
+const INNER_R: f32 = CARD_X + CARD_W - 16.0; // 620
+const INNER_W: f32 = INNER_R - INNER_L; // 580
 
-const HEADER_DIV_Y: f32 = 68.0;
+const HEADER_DIV_Y: f32 = 64.0;
 
-const TAB_TRACK: RectFBox = RectFBox::new(CARD_X, 78.0, CARD_W, 34.0);
-const TAB_GENERAL_BOX: RectFBox = RectFBox::new(CARD_X + 3.0, 81.0, 241.0, 28.0);
-const TAB_SHORTCUTS_BOX: RectFBox = RectFBox::new(CARD_X + 248.0, 81.0, 241.0, 28.0);
+const TAB_TRACK: RectFBox = RectFBox::new(CARD_X, 74.0, CARD_W, 34.0);
+const TAB_GENERAL_BOX: RectFBox = RectFBox::new(CARD_X + 3.0, 77.0, 301.0, 28.0);
+const TAB_SHORTCUTS_BOX: RectFBox = RectFBox::new(CARD_X + 308.0, 77.0, 301.0, 28.0);
 
 // General tab
-const BEHAVIOR_LABEL_Y: f32 = 124.0;
-const GENERAL_Y: f32 = 144.0;
-const ROW_H: f32 = 38.0;
+const BEHAVIOR_LABEL_Y: f32 = 122.0;
+const GENERAL_Y: f32 = 142.0;
+const ROW_H: f32 = 40.0;
 const GENERAL_ROWS: usize = 6;
-const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 228
+const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 240
 const TOGGLE_W: f32 = 38.0;
 const TOGGLE_H: f32 = 20.0;
-const TOGGLE_X: f32 = INNER_R - TOGGLE_W; // 462
+const TOGGLE_X: f32 = INNER_R - TOGGLE_W; // 582
 const INFO_ICON_D: f32 = 16.0;
-const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 303.0, 24.0, 24.0);
+const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 310.0, 24.0, 24.0);
 
-const OUTPUT_LABEL_Y: f32 = 388.0;
-const OUTPUT_Y: f32 = 408.0;
+const OUTPUT_LABEL_Y: f32 = 400.0;
+const OUTPUT_Y: f32 = 420.0;
 const OUTPUT_ROW1_H: f32 = 84.0;
-const OUTPUT_ROW2_H: f32 = 50.0;
-const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 134
-const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 422.0, 308.0, 32.0);
-const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 422.0, 60.0, 32.0);
-const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 422.0, 76.0, 32.0);
+const OUTPUT_ROW2_H: f32 = 52.0;
+const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 136
+const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 434.0, 428.0, 32.0);
+const BTN_RESET_DIR: RectFBox = RectFBox::new(476.0, 434.0, 60.0, 32.0);
+const BTN_BROWSE: RectFBox = RectFBox::new(544.0, 434.0, 76.0, 32.0);
 
-const FMT_TRACK: RectFBox = RectFBox::new(316.0, 501.0, 184.0, 32.0);
-const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 504.0, 58.0, 26.0);
-const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 504.0, 58.0, 26.0);
-const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 504.0, 58.0, 26.0);
+const FMT_TRACK: RectFBox = RectFBox::new(436.0, 514.0, 184.0, 32.0);
+const FMT_PNG_BOX: RectFBox = RectFBox::new(439.0, 517.0, 58.0, 26.0);
+const FMT_JPG_BOX: RectFBox = RectFBox::new(499.0, 517.0, 58.0, 26.0);
+const FMT_BMP_BOX: RectFBox = RectFBox::new(559.0, 517.0, 58.0, 26.0);
 
-const UPDATES_LABEL_Y: f32 = 558.0;
-const UPDATES_Y: f32 = 578.0;
-const UPDATES_ROW_H: f32 = 52.0;
-const BTN_UPDATE: RectFBox = RectFBox::new(374.0, 589.0, 126.0, 30.0);
+const UPDATES_LABEL_Y: f32 = 574.0;
+const UPDATES_Y: f32 = 594.0;
+const UPDATES_ROW_H: f32 = 54.0;
+const BTN_UPDATE: RectFBox = RectFBox::new(494.0, 606.0, 126.0, 30.0);
 
 // Shortcuts tab
-const SC_GLOBAL_LABEL_Y: f32 = 124.0;
-const SC_GLOBAL_Y: f32 = 144.0;
-const SC_GLOBAL_ROW_H: f32 = 46.0;
-const SC_GLOBAL_H: f32 = SC_GLOBAL_ROW_H * 2.0; // 92
-const SC_CAP_BOX: RectFBox = RectFBox::new(328.0, 152.0, 172.0, 30.0);
-const SC_MULTI_BOX: RectFBox = RectFBox::new(328.0, 198.0, 172.0, 30.0);
+const DEL_BTN_S: f32 = 24.0;
+const DEL_GAP: f32 = 6.0;
 
-const SC_TB_LABEL_Y: f32 = 254.0;
-const BTN_RESET_SHORTCUTS: RectFBox = RectFBox::new(408.0, 248.0, 108.0, 24.0);
-const SC_TB_Y: f32 = 276.0;
+const SC_GLOBAL_LABEL_Y: f32 = 122.0;
+const SC_GLOBAL_Y: f32 = 142.0;
+const SC_GLOBAL_ROW_H: f32 = 42.0;
+const SC_GLOBAL_H: f32 = SC_GLOBAL_ROW_H * 3.0; // 126
+const SC_GLOBAL_BOX_W: f32 = 196.0;
+const SC_GLOBAL_BOX_X: f32 = INNER_R - DEL_BTN_S - DEL_GAP - SC_GLOBAL_BOX_W; // 394
+const SC_GLOBAL_DEL_X: f32 = INNER_R - DEL_BTN_S; // 596
+const SC_CAP_BOX: RectFBox = RectFBox::new(SC_GLOBAL_BOX_X, 148.0, SC_GLOBAL_BOX_W, 30.0);
+const SC_CAP_DEL: RectFBox = RectFBox::new(SC_GLOBAL_DEL_X, 151.0, DEL_BTN_S, DEL_BTN_S);
+const SC_MULTI_BOX: RectFBox = RectFBox::new(SC_GLOBAL_BOX_X, 190.0, SC_GLOBAL_BOX_W, 30.0);
+const SC_MULTI_DEL: RectFBox = RectFBox::new(SC_GLOBAL_DEL_X, 193.0, DEL_BTN_S, DEL_BTN_S);
+const SC_SCROLL_BOX: RectFBox = RectFBox::new(SC_GLOBAL_BOX_X, 232.0, SC_GLOBAL_BOX_W, 30.0);
+const SC_SCROLL_DEL: RectFBox = RectFBox::new(SC_GLOBAL_DEL_X, 235.0, DEL_BTN_S, DEL_BTN_S);
+
+const SC_TB_LABEL_Y: f32 = 286.0;
+const BTN_RESET_SHORTCUTS: RectFBox = RectFBox::new(520.0, 280.0, 116.0, 24.0);
+const SC_TB_Y: f32 = 308.0;
 const SC_TB_ROWS: usize = 9;
 const SC_TB_ROW_H: f32 = 36.0;
 const SC_TB_PAD_Y: f32 = 5.0;
 const SC_TB_H: f32 = SC_TB_PAD_Y * 2.0 + (SC_TB_ROWS as f32) * SC_TB_ROW_H; // 334
-const SC_TB_BOX_W: f32 = 104.0;
+const SC_TB_BOX_W: f32 = 132.0;
 const SC_TB_BOX_H: f32 = 26.0;
-const SC_HINT_Y: f32 = 618.0;
+const SC_HINT_Y: f32 = 648.0;
 
 // Shared footer
-const FOOTER_DIV_BASE_Y: f32 = 646.0;
-const BTN_CANCEL_BASE: RectFBox = RectFBox::new(324.0, 658.0, 82.0, 34.0);
-const BTN_SAVE_BASE: RectFBox = RectFBox::new(416.0, 658.0, 100.0, 34.0);
+const FOOTER_DIV_BASE_Y: f32 = 674.0;
+const BTN_CANCEL_BASE: RectFBox = RectFBox::new(444.0, 686.0, 82.0, 34.0);
+const BTN_SAVE_BASE: RectFBox = RectFBox::new(536.0, 686.0, 100.0, 34.0);
 
 pub const TOAST_ANCHOR_RIGHT: f32 = CARD_X + CARD_W;
 pub const TOAST_ANCHOR_BOTTOM: f32 = FOOTER_DIV_BASE_Y - 4.0;
@@ -377,7 +397,7 @@ struct OptionsState {
     autostart: bool,
     tab: PrefsTab,
 
-    toggle_anim: [f32; 8],
+    toggle_anim: [f32; 9],
     animating: bool,
 
     hover: Option<HitId>,
@@ -423,7 +443,7 @@ fn set_recording(st: &mut OptionsState, target: Option<RecordTarget>) -> Option<
     }
 }
 
-fn toggle_targets(st: &OptionsState) -> [f32; 8] {
+fn toggle_targets(st: &OptionsState) -> [f32; 9] {
     [
         if st.cfg.show_notifications { 1.0 } else { 0.0 },
         if st.cfg.keep_selection { 1.0 } else { 0.0 },
@@ -433,6 +453,7 @@ fn toggle_targets(st: &OptionsState) -> [f32; 8] {
         if st.cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if st.cfg.hotkey_enabled { 1.0 } else { 0.0 },
         if st.cfg.multi_hotkey_enabled { 1.0 } else { 0.0 },
+        if st.cfg.scroll_hotkey_enabled { 1.0 } else { 0.0 },
     ]
 }
 
@@ -460,20 +481,30 @@ fn sc_toolbar_cell(action: ToolbarAction) -> (f32, f32, f32, f32) {
     let idx = action.index();
     let col = idx / SC_TB_ROWS;
     let row = idx % SC_TB_ROWS;
-    let cell_l = if col == 0 { 36.0 } else { 282.0 };
-    let cell_r = if col == 0 { 258.0 } else { 504.0 };
+    let cell_l = if col == 0 { 36.0 } else { 342.0 };
+    let cell_r = if col == 0 { 318.0 } else { 624.0 };
     let ry = SC_TB_Y + SC_TB_PAD_Y + (row as f32) * SC_TB_ROW_H;
     (cell_l, ry, cell_r - cell_l, SC_TB_ROW_H)
 }
 
+fn sc_toolbar_del(action: ToolbarAction) -> RectFBox {
+    let (cl, ry, cw, rh) = sc_toolbar_cell(action);
+    RectFBox::new(cl + cw - DEL_BTN_S, ry + (rh - DEL_BTN_S) * 0.5, DEL_BTN_S, DEL_BTN_S)
+}
+
 fn sc_toolbar_box(action: ToolbarAction) -> RectFBox {
     let (cl, ry, cw, rh) = sc_toolbar_cell(action);
-    RectFBox::new(cl + cw - SC_TB_BOX_W, ry + (rh - SC_TB_BOX_H) * 0.5, SC_TB_BOX_W, SC_TB_BOX_H)
+    RectFBox::new(
+        cl + cw - DEL_BTN_S - DEL_GAP - SC_TB_BOX_W,
+        ry + (rh - SC_TB_BOX_H) * 0.5,
+        SC_TB_BOX_W,
+        SC_TB_BOX_H,
+    )
 }
 
 fn hit_test(
     tab: PrefsTab,
-    hotkey_enabled: bool,
+    cfg: &Config,
     info_rect: RectFBox,
     extra_h: f32,
     px: f32,
@@ -537,8 +568,11 @@ fn hit_test(
             if sc_global_toggle_hit(0).contains(px, py) {
                 return Some(HitId::ToggleHotkey);
             }
-            if hotkey_enabled && SC_CAP_BOX.contains(px, py) {
+            if cfg.hotkey_enabled && SC_CAP_BOX.contains(px, py) {
                 return Some(HitId::CaptureHotkeyBox);
+            }
+            if cfg.hotkey_vk > 0 && SC_CAP_DEL.contains(px, py) {
+                return Some(HitId::ClearCaptureHotkey);
             }
             if sc_global_toggle_hit(1).contains(px, py) {
                 return Some(HitId::ToggleMultiHotkey);
@@ -546,12 +580,27 @@ fn hit_test(
             if SC_MULTI_BOX.contains(px, py) {
                 return Some(HitId::MultiHotkeyBox);
             }
+            if cfg.multi_hotkey_vk > 0 && SC_MULTI_DEL.contains(px, py) {
+                return Some(HitId::ClearMultiHotkey);
+            }
+            if sc_global_toggle_hit(2).contains(px, py) {
+                return Some(HitId::ToggleScrollHotkey);
+            }
+            if SC_SCROLL_BOX.contains(px, py) {
+                return Some(HitId::ScrollHotkeyBox);
+            }
+            if cfg.scroll_hotkey_vk > 0 && SC_SCROLL_DEL.contains(px, py) {
+                return Some(HitId::ClearScrollHotkey);
+            }
             if BTN_RESET_SHORTCUTS.contains(px, py) {
                 return Some(HitId::BtnResetShortcuts);
             }
             for action in ToolbarAction::ALL {
                 if sc_toolbar_box(action).contains(px, py) {
                     return Some(HitId::ToolbarHotkeyBox(action));
+                }
+                if cfg.toolbar_shortcuts.get(action).is_some() && sc_toolbar_del(action).contains(px, py) {
+                    return Some(HitId::ClearToolbarHotkey(action));
                 }
             }
         }
@@ -635,10 +684,10 @@ pub fn show_options_dialog(
         let win_w = wr.width();
         let win_h = wr.height();
 
-        let sw = GetSystemMetrics(0);
-        let sh = GetSystemMetrics(1);
-        let x = ((sw - win_w) / 2).max(0);
-        let y = ((sh - win_h) / 2).max(0);
+        let mut work = RECT::new(0, 0, GetSystemMetrics(0), GetSystemMetrics(1));
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT) as *mut c_void, 0);
+        let x = work.left + ((work.width() - win_w) / 2).max(0);
+        let y = work.top + ((work.height() - win_h) / 2).max(0);
 
         let cname = wide(OPTIONS_CLASS);
         let title = wide("Cishot Preferences");
@@ -692,8 +741,8 @@ pub fn show_options_dialog(
             if AdjustWindowRectExForDpi(&mut wr2, style, 0, ex_style, win_dpi) == 0 {
                 AdjustWindowRectEx(&mut wr2, style, 0, ex_style);
             }
-            let x2 = ((sw - wr2.width()) / 2).max(0);
-            let y2 = ((sh - wr2.height()) / 2).max(0);
+            let x2 = work.left + ((work.width() - wr2.width()) / 2).max(0);
+            let y2 = work.top + ((work.height() - wr2.height()) / 2).max(0);
             SetWindowPos(hwnd, 0, x2, y2, wr2.width(), wr2.height(), SWP_NOZORDER | SWP_NOACTIVATE);
         }
 
@@ -727,6 +776,7 @@ pub fn show_options_dialog(
             if cfg_init.auto_close_shot_set { 1.0 } else { 0.0 },
             if cfg_init.hotkey_enabled { 1.0 } else { 0.0 },
             if cfg_init.multi_hotkey_enabled { 1.0 } else { 0.0 },
+            if cfg_init.scroll_hotkey_enabled { 1.0 } else { 0.0 },
         ];
 
         OPT_HWND.with(|h| *h.borrow_mut() = hwnd);
@@ -1241,7 +1291,7 @@ unsafe fn resize_options_window(st: &mut OptionsState, new_extra_h: f32) {
 struct OptionsView<'a> {
     cfg: &'a Config,
     tab: PrefsTab,
-    toggle_anim: &'a [f32; 8],
+    toggle_anim: &'a [f32; 9],
     hover: Option<HitId>,
     info_pinned: bool,
     recording: Option<RecordTarget>,
@@ -1325,15 +1375,16 @@ unsafe fn draw_hotkey_well(
     let kh = (if compact { 18.0 } else { 22.0 } * rs).round();
     let kpad_x = (if compact { 5.0 } else { 8.0 } * rs).round();
     let kmin_w = (if compact { 20.0 } else { 30.0 } * rs).round();
-    let kgap = (if compact { 3.0 } else { 5.0 } * rs).round();
+    let plus_w = (if compact { 11.0 } else { 14.0 } * rs).round();
     let kfont = if compact { fonts.key_sm } else { fonts.key };
+    let plus_font = if compact { fonts.key_sm } else { fonts.meta };
     let widths: Vec<f32> = keys
         .iter()
         .map(|k| (measure_w(g, kfont, fonts.fmt_center, k) + kpad_x * 2.0).max(kmin_w))
         .collect();
-    let total_w: f32 = widths.iter().sum::<f32>() + kgap * (keys.len().saturating_sub(1) as f32);
+    let total_w: f32 = widths.iter().sum::<f32>() + plus_w * (keys.len().saturating_sub(1) as f32);
     if total_w > rc.width - (8.0 * rs).round() {
-        let joined = keys.join("+");
+        let joined = keys.join(" + ");
         let fitted = fit_single_line(g, fonts.key_sm, fonts.fmt_center, &joined, rc.width - (8.0 * rs).round());
         draw_text_cached(
             g,
@@ -1354,9 +1405,44 @@ unsafe fn draw_hotkey_well(
         stroke_w: line_w,
         enabled,
     };
-    for (k, kw) in keys.iter().zip(widths.iter()) {
+    for (i, (k, kw)) in keys.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            draw_text_cached(
+                g,
+                plus_font,
+                fonts.fmt_center,
+                "+",
+                RectF::new(kx, ky, plus_w, kh),
+                if enabled { COL_INK_SECONDARY } else { COL_INK_MUTED },
+            );
+            kx += plus_w;
+        }
         draw_keycap(g, RectF::new(kx, ky, *kw, kh), k, kstyle);
-        kx += *kw + kgap;
+        kx += *kw;
+    }
+}
+
+unsafe fn draw_delete_btn(
+    g: *mut GpGraphics,
+    rc: RectF,
+    hovered: bool,
+    rs: f32,
+    line_w: f32,
+) {
+    let bg = if hovered { COL_DANGER_BG } else { COL_SURFACE_2 };
+    let border = if hovered { COL_DANGER_BORDER } else { COL_HAIRLINE };
+    let fg = if hovered { COL_DANGER_TEXT } else { COL_INK_MUTED };
+    let r = (5.0 * rs).max(2.0);
+    fill_round(g, rc.x, rc.y, rc.width, rc.height, r, bg);
+    stroke_round(g, rc, r, border, line_w);
+    let cx = rc.x + rc.width * 0.5;
+    let cy = rc.y + rc.height * 0.5;
+    let d = (4.0 * rs).max(3.0);
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(fg, (1.4 * rs).max(1.2), UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawLine(g, pen, cx - d, cy - d, cx + d, cy + d);
+        GdipDrawLine(g, pen, cx + d, cy - d, cx - d, cy + d);
+        GdipDeletePen(pen);
     }
 }
 
@@ -1468,7 +1554,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                 fonts.body,
                 fonts.fmt_near,
                 label,
-                RectF::new(sx(INNER_L), sx(ry), sx(340.0), sx(ROW_H)),
+                RectF::new(sx(INNER_L), sx(ry), sx(460.0), sx(ROW_H)),
                 COL_INK_PRIMARY,
             );
             if *id == HitId::TogglePrioritize {
@@ -1535,7 +1621,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
             fonts.meta,
             fonts.fmt_near,
             prefix,
-            RectF::new(sx(INNER_L + 2.0), sx(458.0), prefix_w + 4.0, sx(15.0)),
+            RectF::new(sx(INNER_L + 2.0), sx(470.0), prefix_w + 4.0, sx(15.0)),
             COL_INK_MUTED,
         );
         draw_text_cached(
@@ -1543,7 +1629,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
             fonts.meta,
             fonts.fmt_near,
             &next_name,
-            RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(458.0), sx(INNER_W) - prefix_w, sx(15.0)),
+            RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(470.0), sx(INNER_W) - prefix_w, sx(15.0)),
             COL_INK_SECONDARY,
         );
         draw_text_cached(
@@ -1551,7 +1637,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
             fonts.meta,
             fonts.fmt_near,
             "Continues where your screenshot folder left off.",
-            RectF::new(sx(INNER_L + 2.0), sx(473.0), sx(INNER_W), sx(15.0)),
+            RectF::new(sx(INNER_L + 2.0), sx(485.0), sx(INNER_W), sx(15.0)),
             COL_INK_MUTED,
         );
 
@@ -1842,7 +1928,9 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                 6,
                 HitId::ToggleHotkey,
                 HitId::CaptureHotkeyBox,
+                HitId::ClearCaptureHotkey,
                 SC_CAP_BOX,
+                SC_CAP_DEL,
                 RecordTarget::GlobalCapture,
                 hotkey_keys(view.cfg.hotkey_mods, view.cfg.hotkey_vk),
             ),
@@ -1852,12 +1940,27 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                 7,
                 HitId::ToggleMultiHotkey,
                 HitId::MultiHotkeyBox,
+                HitId::ClearMultiHotkey,
                 SC_MULTI_BOX,
+                SC_MULTI_DEL,
                 RecordTarget::GlobalMulti,
                 hotkey_keys(view.cfg.multi_hotkey_mods, view.cfg.multi_hotkey_vk),
             ),
+            (
+                "Long screenshot",
+                view.cfg.scroll_hotkey_enabled,
+                8,
+                HitId::ToggleScrollHotkey,
+                HitId::ScrollHotkeyBox,
+                HitId::ClearScrollHotkey,
+                SC_SCROLL_BOX,
+                SC_SCROLL_DEL,
+                RecordTarget::GlobalScroll,
+                hotkey_keys(view.cfg.scroll_hotkey_mods, view.cfg.scroll_hotkey_vk),
+            ),
         ];
-        for (i, (label, enabled, anim_idx, tog_hit, box_hit, box_spec, target, keys)) in
+        let global_count = global_rows.len();
+        for (i, (label, enabled, anim_idx, tog_hit, box_hit, del_hit, box_spec, del_spec, target, keys)) in
             global_rows.iter().enumerate()
         {
             let ry = SC_GLOBAL_Y + (i as f32) * SC_GLOBAL_ROW_H;
@@ -1876,13 +1979,13 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                 fonts.body,
                 fonts.fmt_near,
                 label,
-                RectF::new(sx(INNER_L + TOGGLE_W + 12.0), sx(ry), sx(220.0), sx(SC_GLOBAL_ROW_H)),
+                RectF::new(sx(INNER_L + TOGGLE_W + 12.0), sx(ry), sx(280.0), sx(SC_GLOBAL_ROW_H)),
                 if *enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
             );
             let is_rec = view.recording == Some(*target);
             let well_active = *enabled
                 || is_rec
-                || (*target == RecordTarget::GlobalMulti && view.cfg.multi_hotkey_vk == 0);
+                || (*target != RecordTarget::GlobalCapture && keys.is_empty());
             draw_hotkey_well(
                 g,
                 fonts,
@@ -1897,7 +2000,10 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                     line_w,
                 },
             );
-            if i == 0 {
+            if !keys.is_empty() {
+                draw_delete_btn(g, box_rc(*del_spec), view.hover == Some(*del_hit), rs, line_w);
+            }
+            if i + 1 < global_count {
                 fill_rect(g, sx(INNER_L), sx(ry + SC_GLOBAL_ROW_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
             }
         }
@@ -1959,7 +2065,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                 fonts.body,
                 fonts.fmt_near,
                 action.label(),
-                RectF::new(sx(cl + 2.0), sx(ry), sx(cw - SC_TB_BOX_W - 8.0), sx(rh)),
+                RectF::new(sx(cl + 2.0), sx(ry), sx(cw - SC_TB_BOX_W - DEL_BTN_S - DEL_GAP - 8.0), sx(rh)),
                 if !keys.is_empty() || is_rec { COL_INK_PRIMARY } else { COL_INK_SECONDARY },
             );
             draw_hotkey_well(
@@ -1976,12 +2082,21 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
                     line_w,
                 },
             );
+            if !keys.is_empty() {
+                draw_delete_btn(
+                    g,
+                    box_rc(sc_toolbar_del(action)),
+                    view.hover == Some(HitId::ClearToolbarHotkey(action)),
+                    rs,
+                    line_w,
+                );
+            }
         }
 
         let (hint, hint_col) = match view.shortcut_note {
             Some(note) => (note, COL_RECORD_TEXT),
             None => (
-                "Click a box to record · Backspace to clear · Esc cancels",
+                "Click a box to record · × or Backspace to clear · Esc cancels",
                 COL_INK_MUTED,
             ),
         };
@@ -1998,7 +2113,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
     let footer_div_y = FOOTER_DIV_BASE_Y + view.extra_h;
     fill_rect(g, sx(CARD_X), sx(footer_div_y), sx(CARD_W), line_w, COL_HAIRLINE);
 
-    let hy = sx(665.0 + view.extra_h);
+    let hy = sx(693.0 + view.extra_h);
     let kh = sx(20.0);
     let esc_w = sx(32.0);
     let hint_style = KeycapStyle {
@@ -2153,6 +2268,7 @@ fn render_options_surface_to_png(
         if cfg.auto_close_shot_set { 1.0 } else { 0.0 },
         if cfg.hotkey_enabled { 1.0 } else { 0.0 },
         if cfg.multi_hotkey_enabled { 1.0 } else { 0.0 },
+        if cfg.scroll_hotkey_enabled { 1.0 } else { 0.0 },
     ];
     unsafe {
         let mut ss_bmp: *mut GpBitmap = ptr::null_mut();
@@ -2403,11 +2519,14 @@ unsafe fn capture_hotkey_key(vk: u32) {
         let target = st.recording?;
         match target {
             RecordTarget::GlobalCapture => {
-                let clash = st.cfg.multi_hotkey_enabled
+                let clash = (st.cfg.multi_hotkey_enabled
                     && st.cfg.multi_hotkey_vk == vk
-                    && st.cfg.multi_hotkey_mods == mods;
+                    && st.cfg.multi_hotkey_mods == mods)
+                    || (st.cfg.scroll_hotkey_enabled
+                        && st.cfg.scroll_hotkey_vk == vk
+                        && st.cfg.scroll_hotkey_mods == mods);
                 if clash {
-                    st.shortcut_note = Some("Conflicts with Multi-screenshot".into());
+                    st.shortcut_note = Some("Conflicts with another global shortcut".into());
                 } else {
                     st.cfg.hotkey_mods = mods;
                     st.cfg.hotkey_vk = vk;
@@ -2415,11 +2534,14 @@ unsafe fn capture_hotkey_key(vk: u32) {
                 }
             }
             RecordTarget::GlobalMulti => {
-                let clash = st.cfg.hotkey_enabled
+                let clash = (st.cfg.hotkey_enabled
                     && st.cfg.hotkey_vk == vk
-                    && st.cfg.hotkey_mods == mods;
+                    && st.cfg.hotkey_mods == mods)
+                    || (st.cfg.scroll_hotkey_enabled
+                        && st.cfg.scroll_hotkey_vk == vk
+                        && st.cfg.scroll_hotkey_mods == mods);
                 if clash {
-                    st.shortcut_note = Some("Conflicts with Capture screenshot".into());
+                    st.shortcut_note = Some("Conflicts with another global shortcut".into());
                 } else {
                     st.cfg.multi_hotkey_mods = mods;
                     st.cfg.multi_hotkey_vk = vk;
@@ -2428,11 +2550,50 @@ unsafe fn capture_hotkey_key(vk: u32) {
                     st.shortcut_note = None;
                 }
             }
+            RecordTarget::GlobalScroll => {
+                let clash = (st.cfg.hotkey_enabled
+                    && st.cfg.hotkey_vk == vk
+                    && st.cfg.hotkey_mods == mods)
+                    || (st.cfg.multi_hotkey_enabled
+                        && st.cfg.multi_hotkey_vk == vk
+                        && st.cfg.multi_hotkey_mods == mods);
+                if clash {
+                    st.shortcut_note = Some("Conflicts with another global shortcut".into());
+                } else {
+                    st.cfg.scroll_hotkey_mods = mods;
+                    st.cfg.scroll_hotkey_vk = vk;
+                    st.cfg.scroll_hotkey_enabled = true;
+                    st.animating = true;
+                    st.shortcut_note = None;
+                }
+            }
             RecordTarget::Toolbar(action) => {
                 let hk = Hotkey::new(mods, vk);
                 let displaced = st.cfg.toolbar_shortcuts.clear_conflicts(action, hk);
                 st.cfg.toolbar_shortcuts.set(action, Some(hk));
-                st.shortcut_note = displaced.map(|a| format!("Moved from {}", a.label()));
+                let shared_global = if st.cfg.hotkey_enabled
+                    && st.cfg.hotkey_vk == hk.vk
+                    && st.cfg.hotkey_mods == hk.mods
+                {
+                    Some("Capture screenshot")
+                } else if st.cfg.multi_hotkey_enabled
+                    && st.cfg.multi_hotkey_vk == hk.vk
+                    && st.cfg.multi_hotkey_mods == hk.mods
+                {
+                    Some("Multi-screenshot")
+                } else if st.cfg.scroll_hotkey_enabled
+                    && st.cfg.scroll_hotkey_vk == hk.vk
+                    && st.cfg.scroll_hotkey_mods == hk.mods
+                {
+                    Some("Long screenshot")
+                } else {
+                    None
+                };
+                st.shortcut_note = match (displaced, shared_global) {
+                    (Some(a), _) => Some(format!("Moved from {}", a.label())),
+                    (None, Some(g)) => Some(format!("Also used by {} (works inside overlay)", g)),
+                    (None, None) => None,
+                };
             }
         }
         let cb = set_recording(st, None);
@@ -2451,12 +2612,23 @@ unsafe fn clear_recording_target() {
         let target = st.recording?;
         match target {
             RecordTarget::GlobalCapture => {
-                st.shortcut_note = Some("Use the toggle to disable Capture screenshot".into());
+                st.cfg.hotkey_enabled = false;
+                st.cfg.hotkey_mods = 0;
+                st.cfg.hotkey_vk = 0;
+                st.animating = true;
+                st.shortcut_note = Some("Shortcut cleared".into());
             }
             RecordTarget::GlobalMulti => {
                 st.cfg.multi_hotkey_enabled = false;
                 st.cfg.multi_hotkey_mods = 0;
                 st.cfg.multi_hotkey_vk = 0;
+                st.animating = true;
+                st.shortcut_note = Some("Shortcut cleared".into());
+            }
+            RecordTarget::GlobalScroll => {
+                st.cfg.scroll_hotkey_enabled = false;
+                st.cfg.scroll_hotkey_mods = 0;
+                st.cfg.scroll_hotkey_vk = 0;
                 st.animating = true;
                 st.shortcut_note = Some("Shortcut cleared".into());
             }
@@ -2565,7 +2737,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
                 let next = hit_test(
                     st.tab,
-                    st.cfg.hotkey_enabled,
+                    &st.cfg,
                     st.info_rect,
                     st.extra_h,
                     raw_x * inv,
@@ -2816,7 +2988,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
                 let hit = hit_test(
                     st.tab,
-                    st.cfg.hotkey_enabled,
+                    &st.cfg,
                     st.info_rect,
                     st.extra_h,
                     raw_x * inv,
@@ -2826,6 +2998,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let hit_target = match hit {
                     Some(HitId::CaptureHotkeyBox) => Some(RecordTarget::GlobalCapture),
                     Some(HitId::MultiHotkeyBox) => Some(RecordTarget::GlobalMulti),
+                    Some(HitId::ScrollHotkeyBox) => Some(RecordTarget::GlobalScroll),
                     Some(HitId::ToolbarHotkeyBox(a)) => Some(RecordTarget::Toolbar(a)),
                     _ => None,
                 };
@@ -2890,9 +3063,25 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         ClickAction::Repaint
                     }
                     Some(HitId::ToggleHotkey) => {
-                        st.cfg.hotkey_enabled = !st.cfg.hotkey_enabled;
-                        st.shortcut_note = None;
+                        if st.cfg.hotkey_enabled {
+                            st.cfg.hotkey_enabled = false;
+                            st.shortcut_note = None;
+                        } else if st.cfg.hotkey_vk == 0 {
+                            rec_change = set_recording(st, Some(RecordTarget::GlobalCapture)).map(|f| (f, true));
+                            st.shortcut_note = Some("Press a key combo to enable Capture screenshot".into());
+                        } else {
+                            st.cfg.hotkey_enabled = true;
+                            st.shortcut_note = None;
+                        }
                         st.animating = true;
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::ClearCaptureHotkey) => {
+                        st.cfg.hotkey_enabled = false;
+                        st.cfg.hotkey_mods = 0;
+                        st.cfg.hotkey_vk = 0;
+                        st.animating = true;
+                        st.shortcut_note = Some("Shortcut cleared".into());
                         ClickAction::Repaint
                     }
                     Some(HitId::ToggleMultiHotkey) => {
@@ -2909,8 +3098,39 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.animating = true;
                         ClickAction::Repaint
                     }
+                    Some(HitId::ClearMultiHotkey) => {
+                        st.cfg.multi_hotkey_enabled = false;
+                        st.cfg.multi_hotkey_mods = 0;
+                        st.cfg.multi_hotkey_vk = 0;
+                        st.animating = true;
+                        st.shortcut_note = Some("Shortcut cleared".into());
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::ToggleScrollHotkey) => {
+                        if st.cfg.scroll_hotkey_enabled {
+                            st.cfg.scroll_hotkey_enabled = false;
+                            st.shortcut_note = None;
+                        } else if st.cfg.scroll_hotkey_vk == 0 {
+                            rec_change = set_recording(st, Some(RecordTarget::GlobalScroll)).map(|f| (f, true));
+                            st.shortcut_note = Some("Press a key combo to enable Long screenshot".into());
+                        } else {
+                            st.cfg.scroll_hotkey_enabled = true;
+                            st.shortcut_note = None;
+                        }
+                        st.animating = true;
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::ClearScrollHotkey) => {
+                        st.cfg.scroll_hotkey_enabled = false;
+                        st.cfg.scroll_hotkey_mods = 0;
+                        st.cfg.scroll_hotkey_vk = 0;
+                        st.animating = true;
+                        st.shortcut_note = Some("Shortcut cleared".into());
+                        ClickAction::Repaint
+                    }
                     Some(HitId::CaptureHotkeyBox)
                     | Some(HitId::MultiHotkeyBox)
+                    | Some(HitId::ScrollHotkeyBox)
                     | Some(HitId::ToolbarHotkeyBox(_)) => {
                         let next = if st.recording == hit_target { None } else { hit_target };
                         let next_on = next.is_some();
@@ -2918,6 +3138,11 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         if next_on {
                             st.shortcut_note = None;
                         }
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::ClearToolbarHotkey(action)) => {
+                        st.cfg.toolbar_shortcuts.set(action, None);
+                        st.shortcut_note = Some("Shortcut cleared".into());
                         ClickAction::Repaint
                     }
                     Some(HitId::BtnResetShortcuts) => {
@@ -3169,39 +3394,74 @@ mod tests {
     #[test]
     fn hit_test_matches_all_controls_and_respects_disabled_hotkey() {
         let info = INFO_ICON_FALLBACK;
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 120.0, 95.0), Some(HitId::TabGeneral));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 390.0, 95.0), Some(HitId::TabShortcuts));
+        let cfg_on = Config {
+            hotkey_enabled: true,
+            hotkey_vk: VK_F1,
+            multi_hotkey_enabled: true,
+            multi_hotkey_vk: 'D' as u32,
+            scroll_hotkey_enabled: true,
+            scroll_hotkey_vk: 'S' as u32,
+            ..Default::default()
+        };
+        let cfg_off = Config {
+            hotkey_enabled: false,
+            hotkey_vk: 0,
+            multi_hotkey_enabled: false,
+            multi_hotkey_vk: 0,
+            scroll_hotkey_enabled: false,
+            scroll_hotkey_vk: 0,
+            ..Default::default()
+        };
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 120.0, 91.0), Some(HitId::TabGeneral));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 480.0, 91.0), Some(HitId::TabShortcuts));
 
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 162.0), Some(HitId::ToggleNotify));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 200.0), Some(HitId::ToggleKeepSel));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 238.0), Some(HitId::ToggleCursor));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 276.0), Some(HitId::ToggleAutostart));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 314.0), Some(HitId::TogglePrioritize));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 190.0, 314.0), Some(HitId::InfoPrioritize));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 100.0, 352.0), Some(HitId::ToggleAutoCloseShotSet));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 386.0, 438.0), Some(HitId::ResetDir));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 462.0, 438.0), Some(HitId::BrowseDir));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 348.0, 517.0), Some(HitId::FmtPng));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 408.0, 517.0), Some(HitId::FmtJpg));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 468.0, 517.0), Some(HitId::FmtBmp));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 440.0, 604.0), Some(HitId::BtnUpdate));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 365.0, 675.0), Some(HitId::BtnCancel));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 466.0, 675.0), Some(HitId::BtnSave));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 80.0, 365.0, 755.0), Some(HitId::BtnCancel));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 80.0, 466.0, 755.0), Some(HitId::BtnSave));
-        assert_eq!(hit_test(PrefsTab::General, true, info, 0.0, 12.0, 12.0), None);
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 162.0), Some(HitId::ToggleNotify));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 202.0), Some(HitId::ToggleKeepSel));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 242.0), Some(HitId::ToggleCursor));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 282.0), Some(HitId::ToggleAutostart));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 322.0), Some(HitId::TogglePrioritize));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 190.0, 322.0), Some(HitId::InfoPrioritize));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 100.0, 362.0), Some(HitId::ToggleAutoCloseShotSet));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 506.0, 450.0), Some(HitId::ResetDir));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 582.0, 450.0), Some(HitId::BrowseDir));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 468.0, 530.0), Some(HitId::FmtPng));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 528.0, 530.0), Some(HitId::FmtJpg));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 588.0, 530.0), Some(HitId::FmtBmp));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 550.0, 621.0), Some(HitId::BtnUpdate));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 485.0, 703.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 586.0, 703.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 80.0, 485.0, 783.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 80.0, 586.0, 783.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(PrefsTab::General, &cfg_on, info, 0.0, 12.0, 12.0), None);
 
-        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 100.0, 167.0), Some(HitId::ToggleHotkey));
-        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 410.0, 167.0), Some(HitId::CaptureHotkeyBox));
-        assert_eq!(hit_test(PrefsTab::Shortcuts, false, info, 0.0, 410.0, 167.0), None);
-        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 100.0, 213.0), Some(HitId::ToggleMultiHotkey));
-        assert_eq!(hit_test(PrefsTab::Shortcuts, false, info, 0.0, 410.0, 213.0), Some(HitId::MultiHotkeyBox));
-        assert_eq!(hit_test(PrefsTab::Shortcuts, true, info, 0.0, 460.0, 260.0), Some(HitId::BtnResetShortcuts));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 100.0, 163.0), Some(HitId::ToggleHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 480.0, 163.0), Some(HitId::CaptureHotkeyBox));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 608.0, 163.0), Some(HitId::ClearCaptureHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_off, info, 0.0, 480.0, 163.0), None);
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_off, info, 0.0, 608.0, 163.0), None);
+
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 100.0, 205.0), Some(HitId::ToggleMultiHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 480.0, 205.0), Some(HitId::MultiHotkeyBox));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 608.0, 205.0), Some(HitId::ClearMultiHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_off, info, 0.0, 480.0, 205.0), Some(HitId::MultiHotkeyBox));
+
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 100.0, 247.0), Some(HitId::ToggleScrollHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 480.0, 247.0), Some(HitId::ScrollHotkeyBox));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 608.0, 247.0), Some(HitId::ClearScrollHotkey));
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_off, info, 0.0, 608.0, 247.0), None);
+
+        assert_eq!(hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, 570.0, 292.0), Some(HitId::BtnResetShortcuts));
         for action in ToolbarAction::ALL {
             let b = sc_toolbar_box(action);
             assert_eq!(
-                hit_test(PrefsTab::Shortcuts, true, info, 0.0, b.x + b.w * 0.5, b.y + b.h * 0.5),
+                hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, b.x + b.w * 0.5, b.y + b.h * 0.5),
                 Some(HitId::ToolbarHotkeyBox(action))
+            );
+            let d = sc_toolbar_del(action);
+            let expected_del = cfg_on.toolbar_shortcuts.get(action).map(|_| HitId::ClearToolbarHotkey(action));
+            assert_eq!(
+                hit_test(PrefsTab::Shortcuts, &cfg_on, info, 0.0, d.x + d.w * 0.5, d.y + d.h * 0.5),
+                expected_del
             );
         }
     }
@@ -3209,8 +3469,9 @@ mod tests {
     #[test]
     fn right_rail_controls_align_cleanly() {
         assert_eq!((TOGGLE_X + TOGGLE_W) as i32, INNER_R as i32);
-        assert_eq!((SC_CAP_BOX.x + SC_CAP_BOX.w) as i32, INNER_R as i32);
-        assert_eq!((SC_MULTI_BOX.x + SC_MULTI_BOX.w) as i32, INNER_R as i32);
+        assert_eq!((SC_CAP_DEL.x + SC_CAP_DEL.w) as i32, INNER_R as i32);
+        assert_eq!((SC_MULTI_DEL.x + SC_MULTI_DEL.w) as i32, INNER_R as i32);
+        assert_eq!((SC_SCROLL_DEL.x + SC_SCROLL_DEL.w) as i32, INNER_R as i32);
         assert_eq!((BTN_RESET_SHORTCUTS.x + BTN_RESET_SHORTCUTS.w) as i32, (CARD_X + CARD_W) as i32);
         assert_eq!((BTN_BROWSE.x + BTN_BROWSE.w) as i32, INNER_R as i32);
         assert_eq!((FMT_TRACK.x + FMT_TRACK.w) as i32, INNER_R as i32);

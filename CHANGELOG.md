@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.8
+- Add Long screenshot capture with sticky header/footer stripping, smooth 60 Hz scrolling, bottom-center Stop bar excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), mixed-DPI fixes, and `32,000 px` / `384 MB` / `240`-frame safety caps
+- Add configurable global Long screenshot hotkey and expanded clear (`×`) controls in Preferences -> Shortcuts
+- Add click-to-preview full-resolution Shot set viewer with `Ctrl +/-`, cursor-anchored `Ctrl + Scroll`, `Ctrl + 0`, drag pan, double-click Fit/`1:1`, and `Esc`
+- Preserve `1:1` HD Shot set sheets (`65,000 px` / `512 MB` guard) and auto-switch tall captures (`height > width * 1.8`) to Files (`CF_HDROP`) mode to keep full width in chat apps
+- Route toolbar padding, gap, and side misclicks to the nearest button while blocking outer-halo `Close` triggers and consuming color-picker dismiss clicks
+- Improve Windows `Win + V` compatibility (`PNG` before `CF_DIB`, `CanIncludeInClipboardHistory = 1`), fix `h_png` leak on `CF_DIB` allocation failure, and warn for `>4 MB` PNGs or `Files` mode
+
 ## v0.2.7
 - Add General and Shortcuts tabs in Preferences with a configurable global Multi-screenshot hotkey (off by default)
 - Add customizable Toolbar shortcuts for all 18 toolbar actions (empty by default except Copy Ctrl+C and Save Ctrl+S; Esc stays active as emergency close)

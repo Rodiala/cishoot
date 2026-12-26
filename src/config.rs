@@ -300,6 +300,9 @@ pub struct Config {
     pub multi_hotkey_enabled: bool,
     pub multi_hotkey_mods: u32,
     pub multi_hotkey_vk: u32,
+    pub scroll_hotkey_enabled: bool,
+    pub scroll_hotkey_mods: u32,
+    pub scroll_hotkey_vk: u32,
     pub toolbar_shortcuts: ToolbarShortcuts,
     pub show_notifications: bool,
     pub keep_selection: bool,
@@ -435,6 +438,9 @@ impl Default for Config {
             multi_hotkey_enabled: false,
             multi_hotkey_mods: 0,
             multi_hotkey_vk: 0,
+            scroll_hotkey_enabled: false,
+            scroll_hotkey_mods: 0,
+            scroll_hotkey_vk: 0,
             toolbar_shortcuts: ToolbarShortcuts::default(),
             show_notifications: true,
             keep_selection: false,
@@ -543,6 +549,19 @@ fn parse_config_str(text: &str) -> Config {
                     }
                 }
             }
+            "scroll_hotkey_enabled" => cfg.scroll_hotkey_enabled = parse_bool(v, false),
+            "scroll_hotkey_mods" => {
+                if let Ok(m) = v.parse::<u32>() {
+                    cfg.scroll_hotkey_mods = m & MOD_MASK;
+                }
+            }
+            "scroll_hotkey_vk" => {
+                if let Ok(vk) = v.parse::<u32>() {
+                    if vk < 256 {
+                        cfg.scroll_hotkey_vk = vk;
+                    }
+                }
+            }
             "show_notifications" => cfg.show_notifications = parse_bool(v, true),
             "keep_selection" => cfg.keep_selection = parse_bool(v, false),
             "capture_cursor" => cfg.capture_cursor = parse_bool(v, false),
@@ -623,13 +642,16 @@ fn serialize_config(cfg: &Config) -> String {
         tb_lines.push_str(&format!("{}={}\n", action.config_key(), val));
     }
     format!(
-        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nmulti_hotkey_enabled={}\nmulti_hotkey_mods={}\nmulti_hotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\ninstruction_size={}\n{}{}",
+        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nmulti_hotkey_enabled={}\nmulti_hotkey_mods={}\nmulti_hotkey_vk={}\nscroll_hotkey_enabled={}\nscroll_hotkey_mods={}\nscroll_hotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\ninstruction_size={}\n{}{}",
         cfg.hotkey_enabled,
         cfg.hotkey_mods & MOD_MASK,
         cfg.hotkey_vk,
         cfg.multi_hotkey_enabled,
         cfg.multi_hotkey_mods & MOD_MASK,
         cfg.multi_hotkey_vk,
+        cfg.scroll_hotkey_enabled,
+        cfg.scroll_hotkey_mods & MOD_MASK,
+        cfg.scroll_hotkey_vk,
         cfg.show_notifications,
         cfg.keep_selection,
         cfg.capture_cursor,
@@ -791,6 +813,8 @@ mod tests {
         let cfg = Config::default();
         assert!(!cfg.multi_hotkey_enabled);
         assert_eq!(cfg.multi_hotkey_vk, 0);
+        assert!(!cfg.scroll_hotkey_enabled);
+        assert_eq!(cfg.scroll_hotkey_vk, 0);
         for action in ToolbarAction::ALL {
             match action {
                 ToolbarAction::Copy => {
@@ -809,6 +833,9 @@ mod tests {
         custom.multi_hotkey_enabled = true;
         custom.multi_hotkey_mods = MOD_CONTROL | MOD_SHIFT;
         custom.multi_hotkey_vk = 'M' as u32;
+        custom.scroll_hotkey_enabled = true;
+        custom.scroll_hotkey_mods = MOD_CONTROL | MOD_ALT;
+        custom.scroll_hotkey_vk = 'S' as u32;
         custom.toolbar_shortcuts.set(ToolbarAction::Copy, None);
         custom.toolbar_shortcuts.set(ToolbarAction::AddToSet, Some(Hotkey::new(MOD_CONTROL, 'D' as u32)));
         let displaced = custom.toolbar_shortcuts.clear_conflicts(ToolbarAction::Pen, Hotkey::new(MOD_CONTROL, 'D' as u32));
@@ -820,6 +847,9 @@ mod tests {
         assert!(parsed.multi_hotkey_enabled);
         assert_eq!(parsed.multi_hotkey_mods, MOD_CONTROL | MOD_SHIFT);
         assert_eq!(parsed.multi_hotkey_vk, 'M' as u32);
+        assert!(parsed.scroll_hotkey_enabled);
+        assert_eq!(parsed.scroll_hotkey_mods, MOD_CONTROL | MOD_ALT);
+        assert_eq!(parsed.scroll_hotkey_vk, 'S' as u32);
         assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::Copy), None);
         assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::Save), Some(Hotkey::new(MOD_CONTROL, VK_S)));
         assert_eq!(parsed.toolbar_shortcuts.get(ToolbarAction::AddToSet), None);

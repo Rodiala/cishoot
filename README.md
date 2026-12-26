@@ -69,7 +69,7 @@ Configure global and toolbar shortcuts under **Preferences → Shortcuts** (open
 
 ## Install
 
-Download `Cishot-Setup-0.2.7.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.8.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 

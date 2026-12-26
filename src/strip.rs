@@ -9,7 +9,9 @@ use crate::capture::{
 use crate::clipboard::{copy_bgra_reliable, copy_files_hdrop};
 use crate::config::{SaveFormat, SheetLayout};
 use crate::overlay::SnapshotPayload;
-use crate::session::{compose_sheet_bgra, remove_session_dir, Session, SetCopyMode, Snapshot};
+use crate::session::{
+    compose_sheet_bgra, load_png_bgra, remove_session_dir, Session, SetCopyMode, Snapshot,
+};
 use crate::win32::*;
 
 const STRIP_CLASS: &str = "Cishot.Strip";
@@ -54,6 +56,7 @@ const MIN_PANEL_H: f32 = 340.0;
 enum StripHit {
     Header,
     HidePanel,
+    Preview(char),
     Remove(char),
     EmptySlotAdd,
     ModeAlbum,
@@ -95,6 +98,7 @@ struct StripState {
     hover: Option<StripHit>,
     tracking_leave: bool,
     files_on_clipboard: bool,
+    auto_files_for_tall: bool,
     last_clipboard_dir: Option<PathBuf>,
     dragging: bool,
     drag_cursor: POINT,
@@ -196,6 +200,7 @@ pub fn init_strip(hinst: HINSTANCE, initial_layout: SheetLayout, cbs: StripCallb
             hover: None,
             tracking_leave: false,
             files_on_clipboard: false,
+            auto_files_for_tall: false,
             last_clipboard_dir: None,
             dragging: false,
             drag_cursor: POINT::default(),
@@ -220,6 +225,37 @@ fn refresh_hwnd_after_unlock(hwnd: Option<HWND>) {
             InvalidateRect(h, ptr::null(), 0);
             UpdateWindow(h);
         }
+    }
+}
+
+const TALL_SHOT_RATIO: f64 = 1.8;
+
+fn is_tall_shot(width: i32, height: i32) -> bool {
+    width > 0 && height > 0 && (height as f64) > (width as f64) * TALL_SHOT_RATIO
+}
+
+fn next_copy_mode_on_add(
+    current: SetCopyMode,
+    auto_files_for_tall: bool,
+    width: i32,
+    height: i32,
+) -> (SetCopyMode, bool, bool) {
+    if is_tall_shot(width, height) && current == SetCopyMode::OnePicture {
+        (SetCopyMode::Album, true, true)
+    } else {
+        (current, auto_files_for_tall, false)
+    }
+}
+
+fn sync_copy_mode_after_removal(
+    current: SetCopyMode,
+    auto_files_for_tall: bool,
+    snapshots: &[Snapshot],
+) -> (SetCopyMode, bool) {
+    if auto_files_for_tall && !snapshots.iter().any(|s| is_tall_shot(s.width, s.height)) {
+        (SetCopyMode::OnePicture, false)
+    } else {
+        (current, auto_files_for_tall)
     }
 }
 
@@ -248,6 +284,14 @@ pub fn add_snapshot(payload: SnapshotPayload) {
                     st.pos = None;
                     st.scale = payload.scale.clamp(1.0, 2.5);
                 }
+                let (next_mode, next_auto, auto_switched) = next_copy_mode_on_add(
+                    st.session.copy_mode,
+                    st.auto_files_for_tall,
+                    payload.width,
+                    payload.height,
+                );
+                st.session.copy_mode = next_mode;
+                st.auto_files_for_tall = next_auto;
                 let mode = st.session.copy_mode;
                 let total_h = content_height(count);
                 let view_h = list_view_height(
@@ -260,12 +304,15 @@ pub fn add_snapshot(payload: SnapshotPayload) {
                 );
                 st.scroll_y = (total_h - view_h).max(0.0);
                 let h = unsafe { show_or_refresh_locked(st, Some(payload.anchor_pt)) };
-                (
-                    format!("Added Shot {} ({} in set). Click + Add for more, then Copy image.", letter, count),
-                    Some(notify),
-                    false,
-                    h,
-                )
+                let msg = if auto_switched {
+                    format!(
+                        "Added Shot {} ({}×{}). Switched to Files to keep HD width.",
+                        letter, payload.width, payload.height
+                    )
+                } else {
+                    format!("Added Shot {} ({} in set). Click + Add for more, then Copy image.", letter, count)
+                };
+                (msg, Some(notify), false, h)
             }
             Err(e) => (e, Some(notify), true, None),
         }
@@ -306,6 +353,7 @@ pub fn show_if_nonempty() {
 pub fn destroy_strip() {
     let taken = STRIP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut b| b.take()));
     if let Some(mut st) = taken {
+        crate::preview::close_preview();
         st.session.clear();
         if st.hwnd != 0 {
             unsafe { DestroyWindow(st.hwnd); }
@@ -573,6 +621,9 @@ fn hit_test(
             if in_rect(x, y, close_r) {
                 return Some(StripHit::Remove(snap.letter));
             }
+            if in_rect(x, y, (PAD, cy, CARD_W, CARD_H)) {
+                return Some(StripHit::Preview(snap.letter));
+            }
         }
         if snapshots.len() == 1 {
             let slot_y = list_top + (CARD_H + CARD_GAP) - scroll_y;
@@ -757,7 +808,14 @@ unsafe fn paint_strip_surface(g: *mut GpGraphics, view: StripPaintView<'_>) {
                 GdipDisposeImage(tbmp);
             }
         }
-        stroke_round(g, RectF::new(cx, cy_s, cw, ch), sx(8.0), COL_HAIRLINE, lw);
+        let prev_hov = view.hover == Some(StripHit::Preview(snap.letter));
+        stroke_round(
+            g,
+            RectF::new(cx, cy_s, cw, ch),
+            sx(8.0),
+            if prev_hov { COL_ACCENT } else { COL_HAIRLINE },
+            if prev_hov { (1.5 * scale).max(1.5) } else { lw },
+        );
 
         let bx = cx + sx(6.0);
         let by = cy_s + sx(6.0);
@@ -898,9 +956,12 @@ unsafe fn paint_strip_surface(g: *mut GpGraphics, view: StripPaintView<'_>) {
         );
     }
 
-    let mode_hint = match view.copy_mode {
-        SetCopyMode::OnePicture => "Joins shots into 1 PNG (Ctrl+V)",
-        SetCopyMode::Album => "Separate files (Telegram, Discord)",
+    let has_tall = view.snapshots.iter().any(|s| is_tall_shot(s.width, s.height));
+    let mode_hint = match (view.copy_mode, has_tall) {
+        (SetCopyMode::OnePicture, true) => "Chats may shrink tall images",
+        (SetCopyMode::OnePicture, false) => "Joins shots into 1 PNG (Ctrl+V)",
+        (SetCopyMode::Album, true) => "Lossless PNG file (keeps HD width)",
+        (SetCopyMode::Album, false) => "Separate files (Telegram, Discord)",
     };
     draw_text(
         g,
@@ -1031,6 +1092,13 @@ enum StripAction {
     CopyAll,
     SaveAll,
     NewShot,
+    Preview {
+        hinst: HINSTANCE,
+        owner: HWND,
+        letter: char,
+        path: PathBuf,
+        scale: f32,
+    },
     Refresh,
     RefreshHwnd(Option<HWND>),
 }
@@ -1060,6 +1128,10 @@ fn clear_strip_locked(st: &mut StripState) {
     } else {
         st.session.clear();
     }
+    if st.auto_files_for_tall {
+        st.session.copy_mode = SetCopyMode::OnePicture;
+        st.auto_files_for_tall = false;
+    }
     st.feedback = Feedback::None;
     st.hover = None;
 }
@@ -1071,6 +1143,7 @@ unsafe fn clear_and_hide_strip() {
         clear_strip_locked(st);
         show_or_refresh_locked(st, None)
     });
+    crate::preview::close_preview();
     refresh_hwnd_after_unlock(h);
 }
 
@@ -1115,15 +1188,26 @@ unsafe fn perform_copy_all(hwnd: HWND) {
                     } else {
                         set_feedback(hwnd, Feedback::CopiedFiles);
                     }
-                    notify("Cishot".into(), format!("Copied {} PNG files (paste in Telegram/Discord/Explorer)", count), NIIF_INFO);
+                    let msg = if count == 1 {
+                        "Copied 1 PNG file (full HD — Win+V ignores files)".to_string()
+                    } else {
+                        format!("Copied {} PNG files (chat/Explorer — Win+V ignores files)", count)
+                    };
+                    notify("Cishot".into(), msg, NIIF_INFO);
                 }
                 Err(e) => notify("Cishot copy failed".into(), e, NIIF_ERROR),
             }
         }
         SetCopyMode::OnePicture => {
-            match compose_sheet_bgra(&snaps, "Screenshot", layout) {
+            // Bypass sheet caps for single snapshots (preserves full 1:1 resolution of long screenshots).
+            let image_res = if snaps.len() == 1 {
+                load_png_bgra(&snaps[0].path)
+            } else {
+                compose_sheet_bgra(&snaps, "Screenshot", layout)
+            };
+            match image_res {
                 Ok((bgra, w, h)) => match copy_bgra_reliable(owner, &bgra, w, h) {
-                    Ok(_) => {
+                    Ok(rep) => {
                         STRIP.with(|cell| {
                             if let Ok(mut b) = cell.try_borrow_mut() {
                                 if let Some(st) = b.as_mut() {
@@ -1140,7 +1224,11 @@ unsafe fn perform_copy_all(hwnd: HWND) {
                         } else {
                             set_feedback(hwnd, Feedback::CopiedImage);
                         }
-                        notify("Cishot".into(), format!("Copied {} shots as 1 image ({}×{})", count, w, h), NIIF_INFO);
+                        let mut msg = format!("Copied {} shots as 1 image ({}×{})", count, w, h);
+                        if rep.exceeds_win_history_limit() {
+                            msg.push_str(" · >4 MB, Win+V may skip");
+                        }
+                        notify("Cishot".into(), msg, NIIF_INFO);
                     }
                     Err(e) => notify("Cishot copy failed".into(), e, NIIF_ERROR),
                 },
@@ -1299,9 +1387,9 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         WM_LBUTTONDOWN => {
             let x = loword_i32(lparam) as f32;
             let y = hiword_i32(lparam) as f32;
-            let action = STRIP.with(|cell| {
-                let Ok(mut b) = cell.try_borrow_mut() else { return (StripAction::None, None) };
-                let Some(st) = b.as_mut() else { return (StripAction::None, None) };
+            let (action, layout_cb, close_preview) = STRIP.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else { return (StripAction::None, None, false) };
+                let Some(st) = b.as_mut() else { return (StripAction::None, None, false) };
                 let panel_h = st.win_size.1 as f32 / st.scale;
                 let hit = hit_test(
                     &st.session.snapshots,
@@ -1319,52 +1407,80 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                         st.drag_cursor = pt;
                         st.drag_win = st.pos.unwrap_or((0, 0));
                         SetCapture(hwnd);
-                        (StripAction::None, None)
+                        (StripAction::None, None, false)
                     }
-                    Some(StripHit::HidePanel) => (StripAction::Hide, None),
+                    Some(StripHit::HidePanel) => (StripAction::Hide, None, false),
+                    Some(StripHit::Preview(letter)) => {
+                        if let Some(snap) = st.session.snapshots.iter().find(|s| s.letter == letter) {
+                            (
+                                StripAction::Preview {
+                                    hinst: st.hinst,
+                                    owner: st.cbs.owner_hwnd,
+                                    letter: snap.letter,
+                                    path: snap.path.clone(),
+                                    scale: st.scale,
+                                },
+                                None,
+                                false,
+                            )
+                        } else {
+                            (StripAction::None, None, false)
+                        }
+                    }
                     Some(StripHit::Remove(letter)) => {
                         st.session.remove(letter);
+                        let (next_mode, next_auto) = sync_copy_mode_after_removal(
+                            st.session.copy_mode,
+                            st.auto_files_for_tall,
+                            &st.session.snapshots,
+                        );
+                        st.session.copy_mode = next_mode;
+                        st.auto_files_for_tall = next_auto;
                         st.feedback = Feedback::None;
                         st.hover = None;
-                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None)
+                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None, true)
                     }
-                    Some(StripHit::EmptySlotAdd) | Some(StripHit::NewShot) => (StripAction::NewShot, None),
+                    Some(StripHit::EmptySlotAdd) | Some(StripHit::NewShot) => (StripAction::NewShot, None, false),
                     Some(StripHit::ModeAlbum) => {
                         st.session.copy_mode = SetCopyMode::Album;
+                        st.auto_files_for_tall = false;
                         st.feedback = Feedback::None;
-                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None)
+                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None, false)
                     }
                     Some(StripHit::ModePicture) => {
                         st.session.copy_mode = SetCopyMode::OnePicture;
+                        st.auto_files_for_tall = false;
                         st.feedback = Feedback::None;
-                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None)
+                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None, false)
                     }
                     Some(StripHit::LayoutAuto) => {
                         st.session.sheet_layout = SheetLayout::Auto;
                         st.feedback = Feedback::None;
-                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Auto)))
+                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Auto)), false)
                     }
                     Some(StripHit::LayoutVertical) => {
                         st.session.sheet_layout = SheetLayout::Vertical;
                         st.feedback = Feedback::None;
-                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Vertical)))
+                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Vertical)), false)
                     }
                     Some(StripHit::LayoutHorizontal) => {
                         st.session.sheet_layout = SheetLayout::Horizontal;
                         st.feedback = Feedback::None;
-                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Horizontal)))
+                        (StripAction::Refresh, Some((st.cbs.on_layout_changed, SheetLayout::Horizontal)), false)
                     }
-                    Some(StripHit::CopyAll) => (StripAction::CopyAll, None),
-                    Some(StripHit::SaveAll) => (StripAction::SaveAll, None),
+                    Some(StripHit::CopyAll) => (StripAction::CopyAll, None, false),
+                    Some(StripHit::SaveAll) => (StripAction::SaveAll, None, false),
                     Some(StripHit::Close) => {
                         KillTimer(hwnd, TIMER_FEEDBACK);
                         clear_strip_locked(st);
-                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None)
+                        (StripAction::RefreshHwnd(show_or_refresh_locked(st, None)), None, true)
                     }
-                    None => (StripAction::None, None),
+                    None => (StripAction::None, None, false),
                 }
             });
-            let (action, layout_cb) = action;
+            if close_preview {
+                crate::preview::close_preview();
+            }
             if let Some((f, layout)) = layout_cb {
                 f(layout);
             }
@@ -1379,6 +1495,9 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     if let Some(f) = cb {
                         f();
                     }
+                }
+                StripAction::Preview { hinst, owner, letter, path, scale } => {
+                    crate::preview::open_preview(hinst, owner, letter, path, scale);
                 }
                 StripAction::None => {}
             }
@@ -1502,4 +1621,63 @@ pub(crate) fn render_strip_preview(path: &str) -> Result<(), String> {
     let vert_path = std::env::temp_dir().join("cishot_sheet_vertical_preview.png");
     let (v_bgra, vw, vh) = compose_sheet_bgra(&sess.snapshots, "Screenshot", SheetLayout::Vertical)?;
     crate::capture::save_bgra_to_file_with_quality(&v_bgra, vw, vh, &vert_path.to_string_lossy(), 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_snap(letter: char, width: i32, height: i32) -> Snapshot {
+        Snapshot {
+            letter,
+            path: PathBuf::new(),
+            width,
+            height,
+            scale: 1.0,
+            comment_count: 0,
+            thumb_bgra: Vec::new(),
+            thumb_w: 0,
+            thumb_h: 0,
+        }
+    }
+
+    #[test]
+    fn tall_shot_auto_switches_to_files_and_resets_when_removed() {
+        assert!(!is_tall_shot(1920, 1080));
+        assert!(!is_tall_shot(1080, 1920));
+        assert!(is_tall_shot(1920, 4000));
+        assert!(is_tall_shot(2560, 13400));
+
+        // Normal shot leaves OnePicture untouched.
+        assert_eq!(
+            next_copy_mode_on_add(SetCopyMode::OnePicture, false, 1920, 1080),
+            (SetCopyMode::OnePicture, false, false)
+        );
+        // Tall long screenshot auto-switches OnePicture -> Album (CF_HDROP).
+        assert_eq!(
+            next_copy_mode_on_add(SetCopyMode::OnePicture, false, 2560, 13400),
+            (SetCopyMode::Album, true, true)
+        );
+        // Already in manual Album mode: keep auto flag false.
+        assert_eq!(
+            next_copy_mode_on_add(SetCopyMode::Album, false, 2560, 13400),
+            (SetCopyMode::Album, false, false)
+        );
+
+        // Removing the tall shot reverts auto-switched Album back to OnePicture.
+        assert_eq!(
+            sync_copy_mode_after_removal(SetCopyMode::Album, true, &[stub_snap('A', 1920, 1080)]),
+            (SetCopyMode::OnePicture, false)
+        );
+        // Keeping a tall shot stays in Album.
+        assert_eq!(
+            sync_copy_mode_after_removal(SetCopyMode::Album, true, &[stub_snap('A', 1920, 4200)]),
+            (SetCopyMode::Album, true)
+        );
+        // Manual Album mode is never reverted on removal.
+        assert_eq!(
+            sync_copy_mode_after_removal(SetCopyMode::Album, false, &[stub_snap('A', 1920, 1080)]),
+            (SetCopyMode::Album, false)
+        );
+    }
 }

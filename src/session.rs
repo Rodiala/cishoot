@@ -18,13 +18,9 @@ pub const MAX_SESSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const THUMB_MAX_W: i32 = 176;
 const THUMB_MAX_H: i32 = 104;
 
-// Sheet caps matching WellSnap sheetLayout.ts
-const SOFT_SIDE: i32 = 2560;
-const SOFT_TOKENS: i32 = 4784;
-const TOKEN_PATCH: i32 = 28;
-const HARD_SIDE: i32 = 4096;
-const HARD_AREA: i64 = 12_000_000;
-const E_MIN: f32 = 0.75;
+// Memory-safety-only sheet caps so Shot set sheets keep full 1:1 HD pixels
+const MAX_SHEET_SIDE: i32 = 65_000;
+const MAX_SHEET_BYTES: i64 = 512 * 1024 * 1024;
 const MAX_COLS: usize = 6;
 const SEARCH_STEPS: usize = 12;
 const COLUMN_TIE: f32 = 1.02;
@@ -141,11 +137,17 @@ fn make_thumbnail(bgra: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
     if width <= 0 || height <= 0 || bgra.is_empty() {
         return (Vec::new(), 0, 0);
     }
+    // Crop from top for very tall long screenshots so the Shot set card stays readable.
+    let src_h = if height > width.saturating_mul(2) {
+        ((width as f32) * 1.4).round().clamp(1.0, height as f32) as i32
+    } else {
+        height
+    };
     let k = (THUMB_MAX_W as f32 / width as f32)
-        .min(THUMB_MAX_H as f32 / height as f32)
+        .min(THUMB_MAX_H as f32 / src_h as f32)
         .min(1.0);
     let tw = ((width as f32 * k).round() as i32).max(1);
-    let th = ((height as f32 * k).round() as i32).max(1);
+    let th = ((src_h as f32 * k).round() as i32).max(1);
     let mut out = vec![0u8; (tw * th * 4) as usize];
     unsafe {
         let mut src_bmp: *mut GpBitmap = ptr::null_mut();
@@ -184,7 +186,7 @@ fn make_thumbnail(bgra: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
                         0,
                         0,
                         width,
-                        height,
+                        src_h,
                         UnitPixel,
                         ptr::null(),
                         ptr::null(),
@@ -201,6 +203,55 @@ fn make_thumbnail(bgra: &[u8], width: i32, height: i32) -> (Vec<u8>, i32, i32) {
         px[3] = 255;
     }
     (out, tw, th)
+}
+
+pub fn load_png_bgra(path: &Path) -> Result<(Vec<u8>, i32, i32), String> {
+    unsafe {
+        let wsrc = wide(&path.to_string_lossy());
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        let st = GdipCreateBitmapFromFile(wsrc.as_ptr(), &mut bmp);
+        if st != 0 || bmp.is_null() {
+            return Err(format!("GdipCreateBitmapFromFile failed: {}", st));
+        }
+        let mut w: u32 = 0;
+        let mut h: u32 = 0;
+        let mut ok = GdipGetImageWidth(bmp, &mut w) == 0 && GdipGetImageHeight(bmp, &mut h) == 0;
+        if !ok || w == 0 || h == 0 {
+            GdipDisposeImage(bmp);
+            return Err("Invalid image dimensions".into());
+        }
+        let rect = RectI { X: 0, Y: 0, Width: w as i32, Height: h as i32 };
+        let mut data = BitmapData::default();
+        let lock_st = GdipBitmapLockBits(bmp, &rect, IMAGE_LOCK_MODE_READ, PixelFormat32bppARGB, &mut data);
+        if lock_st != 0 || data.Scan0.is_null() {
+            GdipDisposeImage(bmp);
+            return Err(format!("GdipBitmapLockBits failed: {}", lock_st));
+        }
+        let row_bytes = (w as usize) * 4;
+        let mut out = vec![0u8; row_bytes * (h as usize)];
+        let stride = data.Stride as isize;
+        let base = data.Scan0 as *const u8;
+        for y in 0..(h as usize) {
+            let src_off = if stride >= 0 {
+                (y as isize) * stride
+            } else {
+                (h as isize - 1 - y as isize) * stride.abs()
+            };
+            let src_row = base.offset(src_off);
+            let dst_row = out.as_mut_ptr().add(y * row_bytes);
+            ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+        }
+        let _ = GdipBitmapUnlockBits(bmp, &mut data);
+        GdipDisposeImage(bmp);
+        ok = !out.is_empty();
+        if !ok {
+            return Err("Empty image data".into());
+        }
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Ok((out, w as i32, h as i32))
+    }
 }
 
 fn next_session_dir(root: &Path) -> PathBuf {
@@ -306,7 +357,8 @@ impl Session {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("Could not create save folder: {}", e))?;
         }
-        if self.copy_mode == SetCopyMode::OnePicture {
+        // Single snapshot bypasses sheet composition so long captures keep full 1:1 resolution.
+        if self.copy_mode == SetCopyMode::OnePicture && self.snapshots.len() > 1 {
             let (bgra, w, h) = compose_sheet_bgra(&self.snapshots, "Screenshot", self.sheet_layout)?;
             let filename = next_screenshot_name(dir, format.ext());
             let dest = PathBuf::from(dir).join(filename);
@@ -380,14 +432,12 @@ fn sane_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
-fn fits_soft(w: i32, h: i32) -> bool {
-    let tokens_x = (w + TOKEN_PATCH - 1) / TOKEN_PATCH;
-    let tokens_y = (h + TOKEN_PATCH - 1) / TOKEN_PATCH;
-    w.max(h) <= SOFT_SIDE && tokens_x * tokens_y <= SOFT_TOKENS
-}
-
-fn fits_hard(w: i32, h: i32) -> bool {
-    w.max(h) <= HARD_SIDE && (w as i64) * (h as i64) <= HARD_AREA
+fn fits_sheet_cap(w: i32, h: i32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_SHEET_SIDE
+        && h <= MAX_SHEET_SIDE
+        && (w as i64) * (h as i64) * 4 <= MAX_SHEET_BYTES
 }
 
 pub fn plan_sheet_with_measure<F: FnMut(&str, f32) -> f32>(
@@ -399,14 +449,14 @@ pub fn plan_sheet_with_measure<F: FnMut(&str, f32) -> f32>(
     if items.is_empty() {
         return Err("No screenshots to compose".into());
     }
-    let s_min = items
+    let s_max = items
         .iter()
         .map(|it| sane_scale(it.3))
-        .fold(f32::INFINITY, f32::min);
+        .fold(0.0f32, f32::max);
     let base: Vec<(char, f32, f32, String, String)> = items
         .iter()
         .map(|&(letter, w, h, scale)| {
-            let k = s_min / sane_scale(scale);
+            let k = s_max / sane_scale(scale);
             (
                 letter,
                 (w.max(1) as f32) * k,
@@ -418,7 +468,7 @@ pub fn plan_sheet_with_measure<F: FnMut(&str, f32) -> f32>(
         .collect();
 
     let mut layout = |cols: usize, f: f32| -> SheetPlan {
-        let body = (16.0 * s_min * f).round().clamp(14.0, 24.0);
+        let body = (16.0 * s_max * f).round().clamp(14.0, 24.0);
         let head_px = (0.85 * body).round().max(12.0);
         let badge_px = (0.76 * body).round().max(11.0);
         let meta_px = (0.75 * body).round().max(11.0);
@@ -539,34 +589,11 @@ pub fn plan_sheet_with_measure<F: FnMut(&str, f32) -> f32>(
         (best_cols, best_f)
     }
 
-    let (soft_cols, soft_f) = best_for(&mut layout, &candidates, fits_soft);
-    if soft_f > 0.0 && s_min * soft_f >= E_MIN {
-        return Ok(layout(soft_cols, soft_f));
-    }
-
-    let target = (E_MIN / s_min).min(1.0);
-    let mut legible: Option<SheetPlan> = None;
-    for &cols in &candidates {
-        let p = layout(cols, target);
-        if fits_hard(p.width, p.height) {
-            let better = legible
-                .as_ref()
-                .map(|cur| p.width.max(p.height) < cur.width.max(cur.height))
-                .unwrap_or(true);
-            if better {
-                legible = Some(p);
-            }
-        }
-    }
-    if let Some(p) = legible {
-        return Ok(p);
-    }
-
-    let (hard_cols, hard_f) = best_for(&mut layout, &candidates, fits_hard);
-    if hard_f <= 0.0 {
+    let (best_cols, best_f) = best_for(&mut layout, &candidates, fits_sheet_cap);
+    if best_f <= 0.0 {
         return Err("Screenshots are too large to join into one image".into());
     }
-    Ok(layout(hard_cols, hard_f))
+    Ok(layout(best_cols, best_f))
 }
 
 pub fn compose_sheet_bgra(
@@ -721,6 +748,12 @@ pub fn compose_sheet_bgra(
                 let wsrc = wide(&snap.path.to_string_lossy());
                 let mut src_bmp: *mut GpBitmap = ptr::null_mut();
                 if GdipCreateBitmapFromFile(wsrc.as_ptr(), &mut src_bmp) == 0 && !src_bmp.is_null() {
+                    let interp = if cell.img_w == snap.width && cell.img_h == snap.height {
+                        InterpolationModeNearestNeighbor
+                    } else {
+                        InterpolationModeHighQualityBicubic
+                    };
+                    let _ = GdipSetInterpolationMode(g, interp);
                     let _ = GdipDrawImageRectRectI(
                         g,
                         src_bmp,
@@ -829,9 +862,9 @@ mod tests {
         let plan = plan_sheet_with_measure(&items, "Screenshot", SheetLayout::Auto, |s, px| s.len() as f32 * px * 0.55)
             .expect("plan succeeds");
         assert_eq!(plan.cells.len(), 2);
-        assert_eq!(plan.cells[0].img_w, plan.cells[1].img_w);
-        assert_eq!(plan.cells[0].img_h, plan.cells[1].img_h);
-        assert!(fits_hard(plan.width, plan.height));
+        assert_eq!((plan.cells[0].img_w, plan.cells[0].img_h), (800, 600));
+        assert_eq!((plan.cells[1].img_w, plan.cells[1].img_h), (800, 600));
+        assert!(fits_sheet_cap(plan.width, plan.height));
         assert!(plan_sheet_with_measure(&[], "Screenshot", SheetLayout::Auto, |_, _| 0.0).is_err());
 
         let huge = vec![
@@ -841,8 +874,9 @@ mod tests {
             ('D', 3840, 2160, 1.0),
         ];
         let hp = plan_sheet_with_measure(&huge, "Screenshot", SheetLayout::Auto, |s, px| s.len() as f32 * px * 0.55)
-            .expect("huge plan fits hard cap");
-        assert!(fits_hard(hp.width, hp.height));
+            .expect("huge plan fits sheet cap");
+        assert!(fits_sheet_cap(hp.width, hp.height));
+        assert!(hp.cells.iter().all(|c| c.img_w == 3840 && c.img_h == 2160));
     }
 
     #[test]
@@ -906,8 +940,53 @@ mod tests {
         let plan = plan_sheet_with_measure(&items, "Screenshot", SheetLayout::Horizontal, |s, px| {
             s.len() as f32 * px * 0.55
         })
-        .expect("26 shots horizontal fits hard cap");
+        .expect("26 shots horizontal fits sheet cap");
         assert_eq!(plan.cells.len(), MAX_SNAPSHOTS);
-        assert!(fits_hard(plan.width, plan.height));
+        assert!(fits_sheet_cap(plan.width, plan.height));
+        assert!(plan.cells.iter().all(|c| c.img_w == 1920 && c.img_h == 1080));
+    }
+
+    #[test]
+    fn plan_sheet_preserves_tall_long_screenshot_with_normal_shot() {
+        let items = vec![
+            ('A', 1920, 12000, 1.0),
+            ('B', 1920, 1080, 1.0),
+        ];
+        for mode in [SheetLayout::Horizontal, SheetLayout::Auto] {
+            let plan = plan_sheet_with_measure(&items, "Screenshot", mode, |s, px| {
+                s.len() as f32 * px * 0.55
+            })
+            .expect("tall long screenshot plan fits sheet cap");
+            assert!(fits_sheet_cap(plan.width, plan.height));
+            assert_eq!((plan.cells[0].img_w, plan.cells[0].img_h), (1920, 12000));
+            assert_eq!((plan.cells[1].img_w, plan.cells[1].img_h), (1920, 1080));
+        }
+    }
+
+    #[test]
+    fn save_all_and_load_png_preserve_tall_single_shot_1_to_1() {
+        ensure_gdiplus();
+        let root = std::env::temp_dir().join(format!("cishot_tall_test_{}", std::process::id()));
+        let out_dir = root.join("out");
+        let _ = fs::remove_dir_all(&root);
+        let mut sess = Session::new_in(&root);
+        sess.copy_mode = SetCopyMode::OnePicture;
+        let (w, h) = (120i32, 5200i32); // exceeds old 4096px side cap
+        let mut img = vec![0xFFu8; (w * h * 4) as usize];
+        for y in 0..h {
+            let idx = ((y * w + 10) * 4) as usize;
+            img[idx] = (y & 0xFF) as u8;
+            img[idx + 1] = ((y >> 4) & 0xFF) as u8;
+            img[idx + 2] = 0xAA;
+        }
+        sess.add(&img, w, h, 1.0, 0).unwrap();
+        let saved = sess.save_all(&out_dir.to_string_lossy(), SaveFormat::Png).unwrap();
+        assert_eq!(saved.len(), 1);
+        let (loaded, lw, lh) = load_png_bgra(&saved[0]).unwrap();
+        assert_eq!((lw, lh), (w, h));
+        let last_row = (((h - 1) * w + 10) * 4) as usize;
+        assert_eq!(loaded[last_row], ((h - 1) & 0xFF) as u8);
+        assert_eq!(loaded[last_row + 2], 0xAA);
+        let _ = fs::remove_dir_all(&root);
     }
 }

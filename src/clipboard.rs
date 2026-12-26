@@ -3,12 +3,43 @@ use std::ptr;
 use crate::capture::encode_bgra_to_png_hglobal;
 use crate::win32::*;
 
+/// Windows Win+V Clipboard History per-item limit documented by Microsoft.
+pub const WIN_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const CF_NAME_HISTORY: &str = "CanIncludeInClipboardHistory";
+
 pub struct CopyReport {
     pub attempts: u32,
     pub wrote_dib: bool,
     pub wrote_png: bool,
+    pub history_opt_in: bool,
+    pub png_bytes: usize,
+    pub dib_bytes: usize,
     pub seq_before: u32,
     pub seq_after: u32,
+}
+
+impl CopyReport {
+    pub fn exceeds_win_history_limit(&self) -> bool {
+        let size = if self.wrote_png { self.png_bytes } else { self.dib_bytes };
+        size > WIN_HISTORY_MAX_BYTES
+    }
+}
+
+/// Build a 4-byte little-endian DWORD HGLOBAL for Windows clipboard policy hints.
+unsafe fn build_dword_hglobal(value: u32) -> Result<HGLOBAL, String> {
+    let bytes = value.to_le_bytes();
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if hmem == 0 {
+        return Err("GlobalAlloc(DWORD) failed".into());
+    }
+    let dst = GlobalLock(hmem) as *mut u8;
+    if dst.is_null() {
+        GlobalFree(hmem);
+        return Err("GlobalLock(DWORD) failed".into());
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    GlobalUnlock(hmem);
+    Ok(hmem)
 }
 
 /// Build a bottom-up 32-bit BI_RGB CF_DIB HGLOBAL for maximum Win32 app compatibility.
@@ -131,7 +162,7 @@ pub fn copy_files_hdrop(owner_hwnd: HWND, paths: &[std::path::PathBuf]) -> Resul
 }
 
 /// Reliable clipboard copy that eliminates Lightshot's intermittent Ctrl+C drops:
-/// 1. Pre-encodes both CF_DIB and PNG *before* opening clipboard (minimizes lock hold time).
+/// 1. Pre-encodes PNG (richest first), CF_DIB, and CanIncludeInClipboardHistory=1 *before* opening clipboard.
 /// 2. Retries OpenClipboard up to 20 times with short backoff to beat cbdhsvc / FDM locks.
 /// 3. Verifies GetClipboardSequenceNumber() incremented.
 pub fn copy_bgra_reliable(owner_hwnd: HWND, bgra: &[u8], width: i32, height: i32) -> Result<CopyReport, String> {
@@ -141,8 +172,13 @@ pub fn copy_bgra_reliable(owner_hwnd: HWND, bgra: &[u8], width: i32, height: i32
 
     unsafe {
         let cf_png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let cf_history = RegisterClipboardFormatW(wide(CF_NAME_HISTORY).as_ptr());
         let h_dib = build_dib_hglobal(bgra, width, height)?;
         let h_png = encode_bgra_to_png_hglobal(bgra, width, height).ok();
+        let h_hist = if cf_history != 0 { build_dword_hglobal(1).ok() } else { None };
+        let png_bytes = h_png.map(|hp| GlobalSize(hp)).unwrap_or(0);
+        let dib_bytes = std::mem::size_of::<BITMAPINFOHEADER>()
+            .saturating_add((width as usize).saturating_mul(height as usize).saturating_mul(4));
 
         let seq_before = GetClipboardSequenceNumber();
         let attempts = match open_clipboard_reliable(owner_hwnd) {
@@ -152,11 +188,24 @@ pub fn copy_bgra_reliable(owner_hwnd: HWND, bgra: &[u8], width: i32, height: i32
                 if let Some(hp) = h_png {
                     GlobalFree(hp);
                 }
+                if let Some(hh) = h_hist {
+                    GlobalFree(hh);
+                }
                 return Err(e);
             }
         };
 
         EmptyClipboard();
+
+        // Place richest format first (PNG), then CF_DIB for legacy Win32 compatibility.
+        let mut wrote_png = false;
+        if let Some(hp) = h_png {
+            if cf_png != 0 && SetClipboardData(cf_png, hp) != 0 {
+                wrote_png = true;
+            } else {
+                GlobalFree(hp);
+            }
+        }
 
         let mut wrote_dib = false;
         if SetClipboardData(CF_DIB, h_dib) != 0 {
@@ -165,12 +214,12 @@ pub fn copy_bgra_reliable(owner_hwnd: HWND, bgra: &[u8], width: i32, height: i32
             GlobalFree(h_dib);
         }
 
-        let mut wrote_png = false;
-        if let Some(hp) = h_png {
-            if cf_png != 0 && SetClipboardData(cf_png, hp) != 0 {
-                wrote_png = true;
+        let mut history_opt_in = false;
+        if let Some(hh) = h_hist {
+            if cf_history != 0 && SetClipboardData(cf_history, hh) != 0 {
+                history_opt_in = true;
             } else {
-                GlobalFree(hp);
+                GlobalFree(hh);
             }
         }
 
@@ -191,8 +240,40 @@ pub fn copy_bgra_reliable(owner_hwnd: HWND, bgra: &[u8], width: i32, height: i32
             attempts,
             wrote_dib,
             wrote_png,
+            history_opt_in,
+            png_bytes,
+            dib_bytes,
             seq_before,
             seq_after,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_limit_uses_png_when_written_else_dib() {
+        let base = CopyReport {
+            attempts: 1,
+            wrote_dib: true,
+            wrote_png: true,
+            history_opt_in: true,
+            png_bytes: 1_500_000,
+            dib_bytes: 14_745_600,
+            seq_before: 1,
+            seq_after: 2,
+        };
+        assert!(!base.exceeds_win_history_limit());
+
+        let big_png = CopyReport { png_bytes: WIN_HISTORY_MAX_BYTES + 1, ..base };
+        assert!(big_png.exceeds_win_history_limit());
+
+        let dib_only = CopyReport { wrote_png: false, png_bytes: 0, dib_bytes: WIN_HISTORY_MAX_BYTES + 1, ..base };
+        assert!(dib_only.exceeds_win_history_limit());
+
+        let small_dib_only = CopyReport { wrote_png: false, png_bytes: 0, dib_bytes: 1024, ..base };
+        assert!(!small_dib_only.exceeds_win_history_limit());
     }
 }

@@ -42,6 +42,7 @@ pub type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESU
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ERASEBKGND: u32 = 0x0014;
@@ -65,7 +66,10 @@ pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const MK_CONTROL: usize = 0x0008;
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 pub const WM_HOTKEY: u32 = 0x0312;
 pub const TME_LEAVE: u32 = 0x0000_0002;
 #[repr(C)]
@@ -84,6 +88,8 @@ pub const WM_APP_CLOSE_OVERLAY: u32 = WM_APP + 3;
 pub const WM_APP_UPDATE: u32 = WM_APP + 4;
 pub const WM_APP_FADE: u32 = WM_APP + 5;
 pub const WM_APP_TOAST_TICK: u32 = WM_APP + 6;
+pub const WM_APP_SCROLL_DONE: u32 = WM_APP + 7;
+pub const WM_APP_SCROLL_STATUS: u32 = WM_APP + 8;
 
 // Window styles
 pub const WS_POPUP: u32 = 0x8000_0000;
@@ -99,8 +105,14 @@ pub const WS_SYSMENU: u32 = 0x0008_0000;
 pub const WS_GROUP: u32 = 0x0002_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_OVERLAPPED: u32 = 0x0000_0000;
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
+pub const WS_OVERLAPPEDWINDOW: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const ULW_ALPHA: u32 = 0x0000_0002;
@@ -250,8 +262,14 @@ pub const VK_RMENU: u32 = 0xA5;
 pub const VK_END: usize = 0x23;
 pub const VK_HOME: usize = 0x24;
 pub const VK_LEFT: usize = 0x25;
+pub const VK_UP: usize = 0x26;
 pub const VK_RIGHT: usize = 0x27;
+pub const VK_DOWN: usize = 0x28;
+pub const VK_PRIOR: usize = 0x21;
+pub const VK_NEXT: usize = 0x22;
 pub const VK_DELETE: u32 = 0x2E;
+pub const VK_0: usize = 0x30;
+pub const VK_NUMPAD0: usize = 0x60;
 pub const VK_C: usize = 0x43;
 pub const VK_S: u32 = 0x53;
 pub const VK_V: usize = 0x56;
@@ -740,6 +758,21 @@ extern "system" {
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn SetCursorPos(X: i32, Y: i32) -> BOOL;
+    pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
+    pub fn EnumWindows(
+        lpEnumFunc: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
+        lParam: LPARAM,
+    ) -> BOOL;
+    pub fn EnumChildWindows(
+        hWndParent: HWND,
+        lpEnumFunc: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
+        lParam: LPARAM,
+    ) -> BOOL;
+    pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    pub fn GetAncestor(hwnd: HWND, gaFlags: u32) -> HWND;
+    pub fn WindowFromPoint(Point: POINT) -> HWND;
+    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn RegisterHotKey(hwnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> BOOL;
     pub fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL;
     pub fn CreatePopupMenu() -> HMENU;
@@ -794,6 +827,7 @@ extern "system" {
     pub fn GetWindowLongPtrW(hwnd: HWND, nIndex: i32) -> isize;
     pub fn SetWindowLongPtrW(hwnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn SetLayeredWindowAttributes(hwnd: HWND, crKey: COLORREF, bAlpha: u8, dwFlags: u32) -> BOOL;
+    pub fn SetWindowDisplayAffinity(hwnd: HWND, dwAffinity: u32) -> BOOL;
     pub fn CallWindowProcW(lpPrevWndFunc: isize, hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn IsWindow(hwnd: HWND) -> BOOL;
     pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
@@ -1144,6 +1178,16 @@ extern "system" {
         callback: *const c_void,
         callbackData: *mut c_void,
     ) -> GpStatus;
+    pub fn GdipGetImageWidth(image: *mut GpImage, width: *mut u32) -> GpStatus;
+    pub fn GdipGetImageHeight(image: *mut GpImage, height: *mut u32) -> GpStatus;
+    pub fn GdipBitmapLockBits(
+        bitmap: *mut GpBitmap,
+        rect: *const RectI,
+        flags: u32,
+        format: i32,
+        lockedBitmapData: *mut BitmapData,
+    ) -> GpStatus;
+    pub fn GdipBitmapUnlockBits(bitmap: *mut GpBitmap, lockedBitmapData: *mut BitmapData) -> GpStatus;
     pub fn GdipCreateBitmapFromScan0(
         width: i32,
         height: i32,
@@ -1358,6 +1402,12 @@ pub const COMBINE_MODE_REPLACE: i32 = 0;
 
 #[link(name = "dwmapi")]
 extern "system" {
+    pub fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: u32,
+        pvAttribute: *mut c_void,
+        cbAttribute: u32,
+    ) -> HRESULT;
     pub fn DwmSetWindowAttribute(
         hwnd: HWND,
         dwAttribute: u32,
@@ -1427,7 +1477,65 @@ impl Drop for VsyncTicker {
     }
 }
 
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+pub const DWMWA_CLOAKED: u32 = 14;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+
+pub const GA_ROOT: u32 = 2;
+pub const INPUT_MOUSE: u32 = 0;
+pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+pub const IMAGE_LOCK_MODE_READ: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MOUSEINPUT {
+    pub dx: i32,
+    pub dy: i32,
+    pub mouseData: u32,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct INPUT {
+    pub type_: u32,
+    pub mi: MOUSEINPUT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RectI {
+    pub X: i32,
+    pub Y: i32,
+    pub Width: i32,
+    pub Height: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BitmapData {
+    pub Width: u32,
+    pub Height: u32,
+    pub Stride: i32,
+    pub PixelFormat: i32,
+    pub Scan0: *mut c_void,
+    pub Reserved: usize,
+}
+
+impl Default for BitmapData {
+    fn default() -> Self {
+        Self {
+            Width: 0,
+            Height: 0,
+            Stride: 0,
+            PixelFormat: 0,
+            Scan0: std::ptr::null_mut(),
+            Reserved: 0,
+        }
+    }
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

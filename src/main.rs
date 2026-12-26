@@ -5,6 +5,8 @@ mod clipboard;
 mod config;
 mod options;
 mod overlay;
+mod preview;
+mod scroll;
 mod session;
 mod strip;
 mod toast;
@@ -29,6 +31,7 @@ const APP_NAME: &str = "Cishot";
 const TASK_NAME: &str = "Cishot";
 const HOTKEY_ID: i32 = 1;
 const MULTI_HOTKEY_ID: i32 = 2;
+const SCROLL_HOTKEY_ID: i32 = 3;
 const TRAY_ID: u32 = 1;
 const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
 const WM_KEYUP_U: usize = WM_KEYUP as usize;
@@ -42,10 +45,15 @@ static MULTI_HK_ENABLED: AtomicBool = AtomicBool::new(false);
 static MULTI_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static MULTI_HK_VK: AtomicU32 = AtomicU32::new(0);
 static MULTI_HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static SCROLL_HK_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCROLL_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static SCROLL_HK_VK: AtomicU32 = AtomicU32::new(0);
+static SCROLL_HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
 static HK_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 const IDM_CAPTURE: usize = 1001;
 const IDM_MULTI_CAPTURE: usize = 1004;
+const IDM_SCROLL_CAPTURE: usize = 1005;
 const IDM_SHOW_SET: usize = 1003;
 const IDM_OPTIONS: usize = 1002;
 const IDM_EXIT: usize = 1099;
@@ -146,7 +154,31 @@ fn on_add_to_set(payload: overlay::SnapshotPayload) {
 }
 
 fn on_overlay_closed() {
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            let cfg = get_config();
+            let _ = apply_hotkey(hwnd, &cfg);
+        }
+    }
     strip::show_if_nonempty();
+}
+
+fn on_scroll_cancelled() {
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            let cfg = get_config();
+            let _ = apply_hotkey(hwnd, &cfg);
+        }
+    }
+    strip::show_if_nonempty();
+}
+
+unsafe fn suspend_register_hotkeys(hwnd: HWND) {
+    UnregisterHotKey(hwnd, HOTKEY_ID);
+    UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+    UnregisterHotKey(hwnd, SCROLL_HOTKEY_ID);
 }
 
 fn on_strip_new_capture() {
@@ -533,6 +565,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let m_enabled = MULTI_HK_ENABLED.load(Ordering::Relaxed);
         let m_vk = MULTI_HK_VK.load(Ordering::Relaxed);
         let m_mods = MULTI_HK_MODS.load(Ordering::Relaxed);
+        let s_enabled = SCROLL_HK_ENABLED.load(Ordering::Relaxed);
+        let s_vk = SCROLL_HK_VK.load(Ordering::Relaxed);
+        let s_mods = SCROLL_HK_MODS.load(Ordering::Relaxed);
 
         if wparam == WM_KEYUP_U || wparam == WM_SYSKEYUP_U {
             if kb.vkCode == hk_vk && HK_SWALLOWED.swap(false, Ordering::Relaxed) {
@@ -541,8 +576,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if kb.vkCode == m_vk && MULTI_HK_SWALLOWED.swap(false, Ordering::Relaxed) {
                 return 1;
             }
+            if kb.vkCode == s_vk && SCROLL_HK_SWALLOWED.swap(false, Ordering::Relaxed) {
+                return 1;
+            }
         } else if (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize)
-            && ((enabled && kb.vkCode == hk_vk) || (m_enabled && kb.vkCode == m_vk))
+            && ((enabled && kb.vkCode == hk_vk)
+                || (m_enabled && kb.vkCode == m_vk)
+                || (s_enabled && kb.vkCode == s_vk))
         {
             let mut mods = 0u32;
             if (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
@@ -555,15 +595,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
             let hwnd = main_hwnd();
             let rec = options::is_recording_hotkey();
-            let open = overlay::is_overlay_open();
-            if hwnd != 0 && hotkey_should_capture(enabled, hk_mods, hk_vk, rec, open, kb.vkCode, mods) {
+            let busy = overlay::is_overlay_open() || scroll::is_scroll_active();
+            if hwnd != 0 && hotkey_should_capture(enabled, hk_mods, hk_vk, rec, busy, kb.vkCode, mods) {
                 HK_SWALLOWED.store(true, Ordering::Relaxed);
                 PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
                 return 1;
             }
-            if hwnd != 0 && hotkey_should_capture(m_enabled, m_mods, m_vk, rec, open, kb.vkCode, mods) {
+            if hwnd != 0 && hotkey_should_capture(m_enabled, m_mods, m_vk, rec, busy, kb.vkCode, mods) {
                 MULTI_HK_SWALLOWED.store(true, Ordering::Relaxed);
                 PostMessageW(hwnd, WM_APP_CAPTURE, 1, 0);
+                return 1;
+            }
+            if hwnd != 0 && hotkey_should_capture(s_enabled, s_mods, s_vk, rec, busy, kb.vkCode, mods) {
+                SCROLL_HK_SWALLOWED.store(true, Ordering::Relaxed);
+                PostMessageW(hwnd, WM_APP_CAPTURE, 2, 0);
                 return 1;
             }
         }
@@ -571,55 +616,82 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     CallNextHookEx(kb_hook(), code, wparam, lparam)
 }
 
-unsafe fn apply_hotkey(hwnd: HWND, cfg: &Config) -> (bool, bool) {
-    UnregisterHotKey(hwnd, HOTKEY_ID);
-    UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+unsafe fn apply_hotkey(hwnd: HWND, cfg: &Config) -> (bool, bool, bool) {
+    suspend_register_hotkeys(hwnd);
     let prev_hook = kb_hook();
     if prev_hook != 0 {
         UnhookWindowsHookEx(prev_hook);
         set_kb_hook(0);
     }
+    let cap_active = cfg.hotkey_enabled && cfg.hotkey_vk > 0 && cfg.hotkey_vk < 256;
     let multi_active = cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0 && cfg.multi_hotkey_vk < 256;
-    let duplicate = cfg.hotkey_enabled
+    let scroll_active = cfg.scroll_hotkey_enabled && cfg.scroll_hotkey_vk > 0 && cfg.scroll_hotkey_vk < 256;
+
+    let dup_multi = cap_active
         && multi_active
         && cfg.hotkey_vk == cfg.multi_hotkey_vk
         && (cfg.hotkey_mods & MOD_MASK) == (cfg.multi_hotkey_mods & MOD_MASK);
-    let multi_eff = multi_active && !duplicate;
+    let dup_scroll = scroll_active
+        && ((cap_active
+            && cfg.hotkey_vk == cfg.scroll_hotkey_vk
+            && (cfg.hotkey_mods & MOD_MASK) == (cfg.scroll_hotkey_mods & MOD_MASK))
+            || (multi_active
+                && !dup_multi
+                && cfg.multi_hotkey_vk == cfg.scroll_hotkey_vk
+                && (cfg.multi_hotkey_mods & MOD_MASK) == (cfg.scroll_hotkey_mods & MOD_MASK)));
+
+    let multi_eff = multi_active && !dup_multi;
+    let scroll_eff = scroll_active && !dup_scroll;
 
     HK_SWALLOWED.store(false, Ordering::Relaxed);
-    HK_ENABLED.store(cfg.hotkey_enabled, Ordering::Relaxed);
+    HK_ENABLED.store(cap_active, Ordering::Relaxed);
     HK_MODS.store(cfg.hotkey_mods & MOD_MASK, Ordering::Relaxed);
     HK_VK.store(cfg.hotkey_vk, Ordering::Relaxed);
     MULTI_HK_SWALLOWED.store(false, Ordering::Relaxed);
     MULTI_HK_ENABLED.store(multi_eff, Ordering::Relaxed);
     MULTI_HK_MODS.store(cfg.multi_hotkey_mods & MOD_MASK, Ordering::Relaxed);
     MULTI_HK_VK.store(cfg.multi_hotkey_vk, Ordering::Relaxed);
+    SCROLL_HK_SWALLOWED.store(false, Ordering::Relaxed);
+    SCROLL_HK_ENABLED.store(scroll_eff, Ordering::Relaxed);
+    SCROLL_HK_MODS.store(cfg.scroll_hotkey_mods & MOD_MASK, Ordering::Relaxed);
+    SCROLL_HK_VK.store(cfg.scroll_hotkey_vk, Ordering::Relaxed);
     HK_PRIORITIZE.store(cfg.prioritize_screenshot, Ordering::Relaxed);
 
-    if !cfg.hotkey_enabled && !multi_eff {
-        return (true, !duplicate);
+    if !cap_active && !multi_eff && !scroll_eff {
+        return (true, !dup_multi, !dup_scroll);
     }
     // Low-level hook runs before RegisterHotKey and eats the key so no app can steal priority
     let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0);
     set_kb_hook(hook);
-    let cap_ok = if !cfg.hotkey_enabled {
+    let busy = options::is_recording_hotkey() || overlay::is_overlay_open() || scroll::is_scroll_active();
+    let cap_ok = if !cap_active {
         true
-    } else if !options::is_recording_hotkey() {
+    } else if !busy {
         (RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk) != 0) || hook != 0
     } else {
         true
     };
-    let multi_ok = if duplicate {
+    let multi_ok = if dup_multi {
         false
     } else if !multi_eff {
         true
-    } else if !options::is_recording_hotkey() {
+    } else if !busy {
         (RegisterHotKey(hwnd, MULTI_HOTKEY_ID, cfg.multi_hotkey_mods | MOD_NOREPEAT, cfg.multi_hotkey_vk) != 0)
             || hook != 0
     } else {
         true
     };
-    (cap_ok, multi_ok)
+    let scroll_ok = if dup_scroll {
+        false
+    } else if !scroll_eff {
+        true
+    } else if !busy {
+        (RegisterHotKey(hwnd, SCROLL_HOTKEY_ID, cfg.scroll_hotkey_mods | MOD_NOREPEAT, cfg.scroll_hotkey_vk) != 0)
+            || hook != 0
+    } else {
+        true
+    };
+    (cap_ok, multi_ok, scroll_ok)
 }
 
 fn on_recording_changed(recording: bool) {
@@ -631,17 +703,21 @@ fn on_recording_changed(recording: bool) {
         let cfg = get_config();
         if recording {
             // Only release RegisterHotKey while recording; KB_HOOK stays active & passes through
-            UnregisterHotKey(hwnd, HOTKEY_ID);
-            UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+            suspend_register_hotkeys(hwnd);
         } else {
+            let cap_active = cfg.hotkey_enabled && cfg.hotkey_vk > 0 && cfg.hotkey_vk < 256;
             let multi_active = cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0 && cfg.multi_hotkey_vk < 256;
-            if cfg.hotkey_enabled {
+            let scroll_active = cfg.scroll_hotkey_enabled && cfg.scroll_hotkey_vk > 0 && cfg.scroll_hotkey_vk < 256;
+            if cap_active {
                 let _ = RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk);
             }
             if multi_active {
                 let _ = RegisterHotKey(hwnd, MULTI_HOTKEY_ID, cfg.multi_hotkey_mods | MOD_NOREPEAT, cfg.multi_hotkey_vk);
             }
-            if (cfg.hotkey_enabled || multi_active) && kb_hook() == 0 {
+            if scroll_active {
+                let _ = RegisterHotKey(hwnd, SCROLL_HOTKEY_ID, cfg.scroll_hotkey_mods | MOD_NOREPEAT, cfg.scroll_hotkey_vk);
+            }
+            if (cap_active || multi_active || scroll_active) && kb_hook() == 0 {
                 set_kb_hook(SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0));
             }
         }
@@ -713,15 +789,20 @@ fn on_options_applied(incoming_cfg: Config, autostart: bool) {
             || old_cfg.hotkey_vk != new_cfg.hotkey_vk
             || old_cfg.multi_hotkey_enabled != new_cfg.multi_hotkey_enabled
             || old_cfg.multi_hotkey_mods != new_cfg.multi_hotkey_mods
-            || old_cfg.multi_hotkey_vk != new_cfg.multi_hotkey_vk;
+            || old_cfg.multi_hotkey_vk != new_cfg.multi_hotkey_vk
+            || old_cfg.scroll_hotkey_enabled != new_cfg.scroll_hotkey_enabled
+            || old_cfg.scroll_hotkey_mods != new_cfg.scroll_hotkey_mods
+            || old_cfg.scroll_hotkey_vk != new_cfg.scroll_hotkey_vk;
 
         if hk_changed {
-            let (cap_ok, multi_ok) = apply_hotkey(hwnd, &new_cfg);
-            if !cap_ok || !multi_ok {
+            let (cap_ok, multi_ok, scroll_ok) = apply_hotkey(hwnd, &new_cfg);
+            if !cap_ok || !multi_ok || !scroll_ok {
                 let conflict_name = if !cap_ok {
                     format_hotkey(new_cfg.hotkey_mods, new_cfg.hotkey_vk)
-                } else {
+                } else if !multi_ok {
                     format_hotkey(new_cfg.multi_hotkey_mods, new_cfg.multi_hotkey_vk)
+                } else {
+                    format_hotkey(new_cfg.scroll_hotkey_mods, new_cfg.scroll_hotkey_vk)
                 };
                 if !cap_ok {
                     new_cfg.hotkey_enabled = old_cfg.hotkey_enabled;
@@ -732,6 +813,11 @@ fn on_options_applied(incoming_cfg: Config, autostart: bool) {
                     new_cfg.multi_hotkey_enabled = old_cfg.multi_hotkey_enabled;
                     new_cfg.multi_hotkey_mods = old_cfg.multi_hotkey_mods;
                     new_cfg.multi_hotkey_vk = old_cfg.multi_hotkey_vk;
+                }
+                if !scroll_ok {
+                    new_cfg.scroll_hotkey_enabled = old_cfg.scroll_hotkey_enabled;
+                    new_cfg.scroll_hotkey_mods = old_cfg.scroll_hotkey_mods;
+                    new_cfg.scroll_hotkey_vk = old_cfg.scroll_hotkey_vk;
                 }
                 let _ = apply_hotkey(hwnd, &new_cfg);
                 notify_balloon_raw(
@@ -776,11 +862,23 @@ fn on_options_applied(incoming_cfg: Config, autostart: bool) {
     }
 }
 
-unsafe fn start_capture(hwnd: HWND, multi_mode: bool) {
-    if overlay::is_overlay_open() {
+unsafe fn start_scroll(hwnd: HWND) {
+    if overlay::is_overlay_open() || scroll::is_scroll_active() {
         return;
     }
     strip::hide_strip();
+    suspend_register_hotkeys(hwnd);
+    scroll::start_scroll_picker(app_hinst(), hwnd, on_scroll_cancelled);
+}
+
+unsafe fn start_capture(hwnd: HWND, multi_mode: bool) {
+    if overlay::is_overlay_open() || scroll::is_scroll_active() {
+        return;
+    }
+    strip::hide_strip();
+    // Suspend RegisterHotKey so toolbar shortcuts sharing a combo with a global hotkey
+    // (e.g. Ctrl+D) still reach the overlay's WM_KEYDOWN instead of being swallowed by WM_HOTKEY.
+    suspend_register_hotkeys(hwnd);
     let cfg = get_config();
     let opts = CaptureOptions {
         capture_cursor: cfg.capture_cursor,
@@ -806,14 +904,16 @@ unsafe fn start_capture(hwnd: HWND, multi_mode: bool) {
         on_overlay_closed,
     };
     overlay::start_capture_overlay(app_hinst(), hwnd, opts, notify_balloon);
+    if !overlay::is_overlay_open() {
+        let _ = apply_hotkey(hwnd, &cfg);
+    }
 }
 
 unsafe fn open_options_dialog(hwnd: HWND, post_update_fade: bool) -> HWND {
     let cfg = get_config();
     if !cfg.prioritize_screenshot {
         // Suspend global hotkeys while Options is open when priority mode is off
-        UnregisterHotKey(hwnd, HOTKEY_ID);
-        UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+        suspend_register_hotkeys(hwnd);
         let prev_hook = kb_hook();
         if prev_hook != 0 {
             UnhookWindowsHookEx(prev_hook);
@@ -855,8 +955,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         "Multi-screenshot".into()
     };
 
+    let scroll_label = if cfg.scroll_hotkey_enabled && cfg.scroll_hotkey_vk > 0 {
+        format!("Long screenshot\t{}", format_hotkey(cfg.scroll_hotkey_mods, cfg.scroll_hotkey_vk))
+    } else {
+        "Long screenshot".into()
+    };
+
     AppendMenuW(menu, MF_STRING, IDM_CAPTURE, wide(&cap_label).as_ptr());
     AppendMenuW(menu, MF_STRING, IDM_MULTI_CAPTURE, wide(&multi_label).as_ptr());
+    AppendMenuW(menu, MF_STRING, IDM_SCROLL_CAPTURE, wide(&scroll_label).as_ptr());
     SetMenuDefaultItem(menu, IDM_CAPTURE as u32, 0);
     let set_count = strip::snapshot_count();
     if set_count > 0 {
@@ -888,6 +995,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         IDM_MULTI_CAPTURE => {
             PostMessageW(hwnd, WM_APP_CAPTURE, 1, 0);
         }
+        IDM_SCROLL_CAPTURE => {
+            PostMessageW(hwnd, WM_APP_CAPTURE, 2, 0);
+        }
         IDM_SHOW_SET => {
             strip::show_if_nonempty();
         }
@@ -904,17 +1014,59 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            if !options::is_recording_hotkey() {
+            if !options::is_recording_hotkey() && !overlay::is_overlay_open() && !scroll::is_scroll_active() {
                 if wparam as i32 == HOTKEY_ID {
                     start_capture(hwnd, false);
                 } else if wparam as i32 == MULTI_HOTKEY_ID {
                     start_capture(hwnd, true);
+                } else if wparam as i32 == SCROLL_HOTKEY_ID {
+                    start_scroll(hwnd);
                 }
             }
             0
         }
         WM_APP_CAPTURE => {
-            start_capture(hwnd, wparam != 0);
+            if wparam == 2 {
+                start_scroll(hwnd);
+            } else {
+                start_capture(hwnd, wparam != 0);
+            }
+            0
+        }
+        WM_APP_SCROLL_STATUS => {
+            scroll::update_status_bar(wparam as i32, lparam as u32);
+            0
+        }
+        WM_APP_SCROLL_DONE => {
+            scroll::finish_session_ui();
+            let cfg = get_config();
+            let _ = apply_hotkey(hwnd, &cfg);
+            if let Some(res) = scroll::take_finished_payload() {
+                match res {
+                    Ok(payload) => {
+                        let (w, h) = (payload.width, payload.height);
+                        let capped = scroll::last_capture_capped();
+                        strip::add_snapshot(payload);
+                        let body = if capped {
+                            format!("Added {}×{} px lossless capture to Shot set (reached safety limit)", w, h)
+                        } else {
+                            format!("Added {}×{} px lossless capture to Shot set", w, h)
+                        };
+                        notify_balloon(
+                            "Cishot long screenshot".into(),
+                            body,
+                            NIIF_INFO,
+                        );
+                    }
+                    Err(e) if e != "Cancelled" => {
+                        strip::show_if_nonempty();
+                        notify_balloon_raw("Cishot long screenshot failed".into(), e, NIIF_WARNING);
+                    }
+                    Err(_) => {
+                        strip::show_if_nonempty();
+                    }
+                }
+            }
             0
         }
         WM_TRAYICON => {
@@ -931,9 +1083,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_DESTROY => {
+            scroll::finish_session_ui();
             strip::destroy_strip();
-            UnregisterHotKey(hwnd, HOTKEY_ID);
-            UnregisterHotKey(hwnd, MULTI_HOTKEY_ID);
+            preview::close_preview();
+            suspend_register_hotkeys(hwnd);
             let prev_hook = kb_hook();
             if prev_hook != 0 {
                 UnhookWindowsHookEx(prev_hook);
@@ -1069,17 +1222,32 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
     let rep = copy_bgra_reliable(owner_hwnd, &bgra, w, h)?;
     unsafe {
         let cf_png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let cf_hist = RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr());
         let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
         let has_png = cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0;
-        if !has_dib || !has_png {
+        let has_hist = cf_hist != 0 && IsClipboardFormatAvailable(cf_hist) != 0;
+        let mut hist_val: Option<u32> = None;
+        if has_hist && OpenClipboard(owner_hwnd) != 0 {
+            let hmem = GetClipboardData(cf_hist);
+            if hmem != 0 && GlobalSize(hmem) >= 4 {
+                let p = GlobalLock(hmem) as *const u8;
+                if !p.is_null() {
+                    let b = std::slice::from_raw_parts(p, 4);
+                    hist_val = Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    GlobalUnlock(hmem);
+                }
+            }
+            CloseClipboard();
+        }
+        if !has_dib || !has_png || !has_hist || hist_val != Some(1) {
             return Err(format!(
-                "Clipboard readback missing format: has_dib={} has_png={}",
-                has_dib, has_png
+                "Clipboard readback missing format: has_dib={} has_png={} has_hist={} hist_val={:?}",
+                has_dib, has_png, has_hist, hist_val
             ));
         }
         lines.push(format!(
-            "CLIPBOARD OK: attempts={} wrote_dib={} wrote_png={} seq={}->{} avail_dib={} avail_png={}",
-            rep.attempts, rep.wrote_dib, rep.wrote_png, rep.seq_before, rep.seq_after, has_dib, has_png
+            "CLIPBOARD OK: attempts={} wrote_dib={} wrote_png={} history_opt_in={} png={}B seq={}->{} avail_dib={} avail_png={} avail_hist={} hist_val=1",
+            rep.attempts, rep.wrote_dib, rep.wrote_png, rep.history_opt_in, rep.png_bytes, rep.seq_before, rep.seq_after, has_dib, has_png, has_hist
         ));
     }
 
@@ -1256,15 +1424,36 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let opt_updated_path = std::env::temp_dir().join("cishot_options_updated_preview.png");
         options::render_options_updated_preview(&opt_updated_path.to_string_lossy(), &preview_cfg, "0.2.4", updater::CURRENT_VERSION, 1.25)?;
         lines.push(format!("OPTIONS_UPDATED_PREVIEW OK: {}", opt_updated_path.to_string_lossy()));
+        let mut sc_cfg = preview_cfg.clone();
+        sc_cfg.multi_hotkey_enabled = true;
+        sc_cfg.multi_hotkey_mods = MOD_CONTROL | MOD_SHIFT;
+        sc_cfg.multi_hotkey_vk = 'D' as u32;
+        sc_cfg.scroll_hotkey_enabled = true;
+        sc_cfg.scroll_hotkey_mods = MOD_CONTROL | MOD_ALT;
+        sc_cfg.scroll_hotkey_vk = 'S' as u32;
+        sc_cfg.toolbar_shortcuts.set(
+            config::ToolbarAction::Rect,
+            Some(config::Hotkey::new(MOD_CONTROL, 'D' as u32)),
+        );
+        sc_cfg.toolbar_shortcuts.set(
+            config::ToolbarAction::AddToSet,
+            Some(config::Hotkey::new(MOD_CONTROL | MOD_SHIFT, 'M' as u32)),
+        );
         let opt_sc_path = std::env::temp_dir().join("cishot_options_shortcuts_preview.png");
-        options::render_options_shortcuts_preview(&opt_sc_path.to_string_lossy(), &preview_cfg, 1.25)?;
+        options::render_options_shortcuts_preview(&opt_sc_path.to_string_lossy(), &sc_cfg, 1.25)?;
         lines.push(format!("OPTIONS_SHORTCUTS_PREVIEW OK: {}", opt_sc_path.to_string_lossy()));
+        let scroll_bar_path = std::env::temp_dir().join("cishot_scroll_bar_preview.png");
+        scroll::render_scroll_bar_preview(&scroll_bar_path.to_string_lossy())?;
+        lines.push(format!("SCROLL_BAR_PREVIEW OK: {}", scroll_bar_path.to_string_lossy()));
         let tb_path = std::env::temp_dir().join("cishot_toolbar_preview.png");
         overlay::render_toolbar_preview(&tb_path.to_string_lossy())?;
         lines.push(format!("TOOLBAR_PREVIEW OK: {}", tb_path.to_string_lossy()));
         let strip_path = std::env::temp_dir().join("cishot_strip_preview.png");
         strip::render_strip_preview(&strip_path.to_string_lossy())?;
         lines.push(format!("STRIP_PREVIEW OK: {}", strip_path.to_string_lossy()));
+        let prev_mock_path = std::env::temp_dir().join("cishot_preview_mock.png");
+        preview::render_preview_mock(&prev_mock_path.to_string_lossy())?;
+        lines.push(format!("PREVIEW_MOCK OK: {}", prev_mock_path.to_string_lossy()));
         let inst_path = std::env::temp_dir().join("cishot_instruction_preview.png");
         overlay::render_instruction_handle_preview(&inst_path.to_string_lossy())?;
         lines.push(format!("INSTRUCTION_PREVIEW OK: {}", inst_path.to_string_lossy()));
@@ -1373,7 +1562,9 @@ fn main() {
         RegisterClassExW(&wc);
         overlay::register_overlay_class(hinst);
         options::register_options_class(hinst);
+        scroll::register_scroll_classes(hinst);
         strip::register_strip_class(hinst);
+        preview::register_preview_class(hinst);
         toast::register_toast_class(hinst);
 
         let title = wide("Cishot");
@@ -1448,8 +1639,11 @@ fn main() {
             .clone()
             .filter(|v| !v.is_empty() && v != updater::CURRENT_VERSION);
 
-        if cfg.hotkey_enabled || (cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0) {
-            let (cap_ok, multi_ok) = apply_hotkey(hwnd, &cfg);
+        if cfg.hotkey_enabled
+            || (cfg.multi_hotkey_enabled && cfg.multi_hotkey_vk > 0)
+            || (cfg.scroll_hotkey_enabled && cfg.scroll_hotkey_vk > 0)
+        {
+            let (cap_ok, multi_ok, scroll_ok) = apply_hotkey(hwnd, &cfg);
             if !cap_ok {
                 let hk_name = format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk);
                 notify_balloon_raw(
@@ -1461,7 +1655,14 @@ fn main() {
                 let hk_name = format_hotkey(cfg.multi_hotkey_mods, cfg.multi_hotkey_vk);
                 notify_balloon_raw(
                     "Cishot multi hotkey conflict".into(),
-                    format!("{} is busy or matches the capture hotkey. Open Tray > Options... to pick another.", hk_name),
+                    format!("{} is busy or matches another global hotkey. Open Tray > Options... to pick another.", hk_name),
+                    NIIF_WARNING,
+                );
+            } else if !scroll_ok {
+                let hk_name = format_hotkey(cfg.scroll_hotkey_mods, cfg.scroll_hotkey_vk);
+                notify_balloon_raw(
+                    "Cishot long screenshot hotkey conflict".into(),
+                    format!("{} is busy or matches another global hotkey. Open Tray > Options... to pick another.", hk_name),
                     NIIF_WARNING,
                 );
             } else if post_update_from.is_none() && !first_run && cfg.hotkey_enabled {

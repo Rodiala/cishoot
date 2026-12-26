@@ -62,6 +62,7 @@ const MARKER_SIZE_STEP: i32 = 4;
 const INSTRUCTION_SIZE_STEP: i32 = 4;
 
 const BAR_PAD: i32 = 5;
+const TOOLBAR_SIDE_HIT_PAD: i32 = 12;
 const ACT_BTN_SIZE: i32 = 42;
 const ACT_BTN_GAP: i32 = 4;
 const EDIT_BTN_SIZE: i32 = 40;
@@ -1254,6 +1255,103 @@ fn compute_layout(st: &mut OverlayState) {
     }
 }
 
+fn toolbar_panel_rect(buttons: &[ToolbarButton], group: BarGroup) -> Option<RECT> {
+    let mut iter = buttons.iter().filter(|b| b.group == group);
+    let first = iter.next()?;
+    let (mut l, mut t, mut r, mut b) = (
+        first.rect.left,
+        first.rect.top,
+        first.rect.right,
+        first.rect.bottom,
+    );
+    for btn in iter {
+        l = l.min(btn.rect.left);
+        t = t.min(btn.rect.top);
+        r = r.max(btn.rect.right);
+        b = b.max(btn.rect.bottom);
+    }
+    Some(RECT::new(l - BAR_PAD, t - BAR_PAD, r + BAR_PAD, b + BAR_PAD))
+}
+
+fn point_dist_sq_to_rect(r: RECT, x: i32, y: i32) -> i64 {
+    let cx = x.clamp(r.left, r.right) as i64;
+    let cy = y.clamp(r.top, r.bottom) as i64;
+    let dx = x as i64 - cx;
+    let dy = y as i64 - cy;
+    dx * dx + dy * dy
+}
+
+fn nearest_button_in_group(
+    buttons: &[ToolbarButton],
+    group: BarGroup,
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.group == group && b.kind != ButtonKind::TextReadout)
+        .min_by_key(|(i, b)| (point_dist_sq_to_rect(b.rect, x, y), *i))
+        .map(|(i, _)| i)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToolbarHit {
+    Button(usize),
+    Consume,
+}
+
+fn hit_test_toolbar(
+    buttons: &[ToolbarButton],
+    sel: Option<RECT>,
+    x: i32,
+    y: i32,
+) -> Option<ToolbarHit> {
+    for (i, btn) in buttons.iter().enumerate() {
+        if btn.rect.contains(x, y) {
+            return Some(if btn.kind == ButtonKind::TextReadout {
+                ToolbarHit::Consume
+            } else {
+                ToolbarHit::Button(i)
+            });
+        }
+    }
+
+    let groups = [BarGroup::Action, BarGroup::Edit, BarGroup::Size, BarGroup::BlurMode];
+    for group in groups {
+        if let Some(panel) = toolbar_panel_rect(buttons, group) {
+            if panel.contains(x, y) {
+                return nearest_button_in_group(buttons, group, x, y).map(ToolbarHit::Button);
+            }
+        }
+    }
+
+    if let Some(sel_raw) = sel {
+        let r = sel_raw.normalized();
+        if r.contains(x, y) || hit_test_resize(r, x, y) != DragMode::None {
+            return None;
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let panel = toolbar_panel_rect(buttons, group)?;
+            let halo = inflate_rect(panel, TOOLBAR_SIDE_HIT_PAD);
+            halo.contains(x, y)
+                .then(|| (point_dist_sq_to_rect(panel, x, y), group))
+        })
+        .min_by_key(|(d, _)| *d)
+        .and_then(|(_, group)| nearest_button_in_group(buttons, group, x, y))
+        .map(|i| {
+            // Never trigger destructive Close from the outer side halo; consume safely instead.
+            if buttons[i].kind == ButtonKind::Close {
+                ToolbarHit::Consume
+            } else {
+                ToolbarHit::Button(i)
+            }
+        })
+}
+
 fn hit_test_resize(r: RECT, x: i32, y: i32) -> DragMode {
     let t = 7;
     let on_l = (x - r.left).abs() <= t && y >= r.top - t && y <= r.bottom + t;
@@ -1788,7 +1886,7 @@ unsafe fn refresh_hover_text_at_cursor(st: &mut OverlayState) {
     }
     let x = pt.x - st.capture.vx;
     let y = pt.y - st.capture.vy;
-    let over_btn = st.buttons.iter().any(|b| b.kind != ButtonKind::TextReadout && b.rect.contains(x, y));
+    let over_btn = matches!(hit_test_toolbar(&st.buttons, st.sel, x, y), Some(ToolbarHit::Button(_)));
     let over_cp = st.color_picker_open
         && color_picker_rects(st).map(|(cp, _)| cp.contains(x, y)).unwrap_or(false);
     if over_btn || over_cp {
@@ -2079,11 +2177,14 @@ unsafe fn do_copy() {
                 (true, false) => "DIB",
                 _ => "PNG",
             };
-            let msg = if rep.attempts > 1 {
+            let mut msg = if rep.attempts > 1 {
                 format!("Copied {}x{} ({}, retry #{})", w, h, fmt, rep.attempts)
             } else {
                 format!("Copied {}x{} ({})", w, h, fmt)
             };
+            if rep.exceeds_win_history_limit() {
+                msg.push_str(" · >4 MB, Win+V may skip");
+            }
             on_sel_saved(sel_rect);
             close_overlay();
             notify("Cishot".into(), msg, NIIF_INFO);
@@ -2896,20 +2997,12 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
     let panel_border = with_alpha(0x00_A8A8A8, reveal.max(0.25));
 
     for group in [BarGroup::Action, BarGroup::Edit, BarGroup::Size, BarGroup::BlurMode] {
-        let mut iter = st.buttons.iter().filter(|b| b.group == group);
-        let Some(first) = iter.next() else { continue };
-        let (mut l, mut t, mut r, mut b) = (first.rect.left, first.rect.top, first.rect.right, first.rect.bottom);
-        for btn in iter {
-            l = l.min(btn.rect.left);
-            t = t.min(btn.rect.top);
-            r = r.max(btn.rect.right);
-            b = b.max(btn.rect.bottom);
-        }
+        let Some(panel) = toolbar_panel_rect(&st.buttons, group) else { continue };
         let panel_rc = RectF::new(
-            (l - BAR_PAD) as f32,
-            (t - BAR_PAD) as f32 + slide_y,
-            (r - l + BAR_PAD * 2) as f32,
-            (b - t + BAR_PAD * 2) as f32,
+            panel.left as f32,
+            panel.top as f32 + slide_y,
+            panel.width() as f32,
+            panel.height() as f32,
         );
         fill_round(g, panel_rc.x + 1.0, panel_rc.y + 2.0, panel_rc.width, panel_rc.height, 10.0, panel_shadow);
         fill_round(g, panel_rc.x, panel_rc.y, panel_rc.width, panel_rc.height, 10.0, panel_bg);
@@ -3594,7 +3687,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 st.color_hover = None;
                 update_tooltip(st);
                 queue_dirty_ui(st);
-                None
+                st.dirty_pending = false;
+                Some(st.dirty_rect.take().map(|r| (st.hwnd, r)))
             });
             if let Some(maybe_dirty) = swatch_hit {
                 if let Some((h, r)) = maybe_dirty {
@@ -3604,18 +3698,18 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return 0;
             }
 
-            let clicked_btn = STATE.with(|s| {
+            let clicked_hit = STATE.with(|s| {
                 let borrow = s.try_borrow().ok()?;
                 let st = borrow.as_ref()?;
-                for btn in &st.buttons {
-                    if btn.rect.contains(x, y) {
-                        return Some(btn.kind);
-                    }
-                }
-                None
+                hit_test_toolbar(&st.buttons, st.sel, x, y).map(|hit| match hit {
+                    ToolbarHit::Button(i) => Some(st.buttons[i].kind),
+                    ToolbarHit::Consume => None,
+                })
             });
-            if let Some(kind) = clicked_btn {
-                handle_button_click(kind);
+            if let Some(maybe_kind) = clicked_hit {
+                if let Some(kind) = maybe_kind {
+                    handle_button_click(kind);
+                }
                 return 0;
             }
 
@@ -3838,8 +3932,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     match st.drag {
                         DragMode::None => {
                             let mut new_cp_hover = None;
+                            let mut over_cp = false;
                             if st.color_picker_open {
-                                if let Some((_, swatches)) = color_picker_rects(st) {
+                                if let Some((cp_rect, swatches)) = color_picker_rects(st) {
+                                    over_cp = cp_rect.contains(x, y);
                                     for (i, sw) in swatches.iter().enumerate() {
                                         if sw.contains(x, y) {
                                             new_cp_hover = Some(i);
@@ -3853,13 +3949,14 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 st.color_hover = new_cp_hover;
                             }
 
-                            let mut new_hover = None;
-                            for (i, btn) in st.buttons.iter().enumerate() {
-                                if btn.kind != ButtonKind::TextReadout && btn.rect.contains(x, y) {
-                                    new_hover = Some(i);
-                                    break;
+                            let new_hover = if over_cp {
+                                None
+                            } else {
+                                match hit_test_toolbar(&st.buttons, st.sel, x, y) {
+                                    Some(ToolbarHit::Button(i)) => Some(i),
+                                    _ => None,
                                 }
-                            }
+                            };
                             let btn_changed = new_hover != st.hover_btn;
                             if btn_changed {
                                 st.hover_btn = new_hover;
@@ -4826,5 +4923,51 @@ mod tests {
         assert_eq!(adjusted_text_index_after_commit(Some(2), "", 1), Some(1));
         assert_eq!(adjusted_text_index_after_commit(Some(0), "keep", 1), Some(1));
         assert_eq!(adjusted_text_index_after_commit(None, "", 1), Some(1));
+    }
+
+    #[test]
+    fn toolbar_hit_routes_gaps_and_side_misclicks_to_nearest_button() {
+        let sel = RECT::new(100, 100, 500, 400);
+        // Action bar below selection: [Copy, Save, Close], Edit bar right of selection: [Pen, Undo], Size bar left of Action.
+        let buttons = vec![
+            ToolbarButton { rect: RECT::new(400, 413, 442, 455), kind: ButtonKind::Copy, group: BarGroup::Action },
+            ToolbarButton { rect: RECT::new(446, 413, 488, 455), kind: ButtonKind::Save, group: BarGroup::Action },
+            ToolbarButton { rect: RECT::new(513, 300, 553, 340), kind: ButtonKind::Tool(Tool::Pen), group: BarGroup::Edit },
+            ToolbarButton { rect: RECT::new(513, 343, 553, 383), kind: ButtonKind::Undo, group: BarGroup::Edit },
+            ToolbarButton { rect: RECT::new(240, 413, 282, 455), kind: ButtonKind::TextDec, group: BarGroup::Size },
+            ToolbarButton { rect: RECT::new(285, 413, 333, 455), kind: ButtonKind::TextReadout, group: BarGroup::Size },
+            ToolbarButton { rect: RECT::new(336, 413, 378, 455), kind: ButtonKind::TextInc, group: BarGroup::Size },
+            ToolbarButton { rect: RECT::new(492, 413, 534, 455), kind: ButtonKind::Close, group: BarGroup::Action },
+        ];
+
+        // Exact hit and readout consumption.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 410, 420), Some(ToolbarHit::Button(0)));
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 300, 430), Some(ToolbarHit::Consume));
+
+        // Inter-button gap inside Action bar routes to the closer button.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 443, 430), Some(ToolbarHit::Button(0)));
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 445, 430), Some(ToolbarHit::Button(1)));
+
+        // Padding inside Action panel (left of Copy, right of Close) routes to nearest button.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 396, 430), Some(ToolbarHit::Button(0)));
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 537, 430), Some(ToolbarHit::Button(7)));
+
+        // Outer halo beside Close consumes safely instead of dismissing the overlay.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 545, 430), Some(ToolbarHit::Consume));
+
+        // Outer gap beside Edit panel (right side misclick) routes to nearest Edit button.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 566, 360), Some(ToolbarHit::Button(3)));
+
+        // Gap between Size bar and Action bar routes to closer panel's nearest button.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 385, 430), Some(ToolbarHit::Button(6)));
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 392, 430), Some(ToolbarHit::Button(0)));
+
+        // Selection interior and resize handle stay untouched.
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 495, 350), None);
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 504, 350), None);
+        assert_eq!(hit_test_toolbar(&buttons, Some(sel), 600, 350), None);
+
+        // No selection -> no hit.
+        assert_eq!(hit_test_toolbar(&[], None, 410, 420), None);
     }
 }
