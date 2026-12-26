@@ -1,7 +1,7 @@
-#define MyAppName "Cishoot"
-#define MyAppVersion "0.2.0"
+#define MyAppName "Cishot"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "Rodiala"
-#define MyAppExeName "cishoot.exe"
+#define MyAppExeName "cishot.exe"
 
 [Setup]
 AppId={{8F4C2A91-6D3B-4E12-9A7F-3C5E1B8D4F20}
@@ -12,15 +12,15 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=..\dist
-OutputBaseFilename=Cishoot-Setup-{#MyAppVersion}
+OutputBaseFilename=Cishot-Setup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 CloseApplications=yes
-AppMutex=Local\CishootSingleInstance
-SetupIconFile=..\assets\cishoot.ico
-UninstallDisplayIcon={app}\cishoot.ico
+AppMutex=Local\CishotSingleInstance
+SetupIconFile=..\assets\cishot.ico
+UninstallDisplayIcon={app}\cishot.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -30,12 +30,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\cishoot.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\cishot.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\cishoot.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\cishot.ico"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\cishoot.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\cishot.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

@@ -8,14 +8,14 @@ use crate::capture::{
 use crate::config::{default_save_dir, format_hotkey, next_screenshot_name, Config, SaveFormat};
 use crate::win32::*;
 
-const OPTIONS_CLASS: &str = "Cishoot.Options";
+const OPTIONS_CLASS: &str = "Cishot.Options";
 const TIMER_ANIM: usize = 2;
 
 const CLIENT_W: i32 = 540;
 const CLIENT_H: i32 = 618;
 const SUPERSAMPLE: f32 = 2.0;
 
-// Cishoot Obsidian Dark palette
+// Cishot Obsidian Dark palette
 const COL_BG: u32 = 0xFF_0B0B0F;
 const COL_SURFACE_1: u32 = 0xFF_1E1E26;
 const COL_SURFACE_2: u32 = 0xFF_272731;
@@ -423,7 +423,7 @@ pub fn show_options_dialog(
         let y = ((sh - win_h) / 2).max(0);
 
         let cname = wide(OPTIONS_CLASS);
-        let title = wide("Cishoot Preferences");
+        let title = wide("Cishot Preferences");
         let hwnd = CreateWindowExW(
             ex_style,
             cname.as_ptr(),
@@ -698,7 +698,7 @@ unsafe fn draw_keycap(g: *mut GpGraphics, rc: RectF, label: &str, style: KeycapS
     draw_text_cached(g, style.font, style.fmt, label, rc, fg);
 }
 
-/// Draws the Cishoot vector logo (Monolith — Vermilion / Cream / Obsidian) scaled to square `(x, y, s)`.
+/// Draws the Cishot vector logo (Monolith — Vermilion / Cream / Obsidian) scaled to square `(x, y, s)`.
 pub unsafe fn draw_app_logo(g: *mut GpGraphics, x: f32, y: f32, s: f32) {
     let rad = (s * (52.0 / 224.0)).max(2.0);
     fill_round(g, x, y, s, s, rad, 0xFF_D9462B);
@@ -716,7 +716,7 @@ pub unsafe fn draw_app_logo(g: *mut GpGraphics, x: f32, y: f32, s: f32) {
     fill_round(g, x + off, y + off, arm, arm, sq_rad, 0xFF_141418);
 }
 
-/// Renders the anti-aliased Cishoot vector logo into an HICON of `size x size`.
+/// Renders the anti-aliased Cishot vector logo into an HICON of `size x size`.
 pub unsafe fn create_app_icon(size: i32) -> HICON {
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -794,10 +794,10 @@ unsafe fn draw_info_tooltip(
 ) {
     let title = "Prioritize screenshot";
     let lines = [
-        "ON: Runs Cishoot as administrator so the shortcut works",
+        "ON: Runs Cishot as administrator so the shortcut works",
         "over Task Manager, admin apps, and open Preferences.",
         "OFF: Removes administrator access (elevated startup is",
-        "removed now; restart Cishoot to drop the current session).",
+        "removed now; restart Cishot to drop the current session).",
     ];
     let pad_x = (13.0 * rs).round();
     let pad_y = (10.0 * rs).round();
@@ -876,7 +876,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         g,
         fonts.title,
         fonts.fmt_near,
-        "Cishoot",
+        "Cishot",
         RectF::new(sx(68.0), sx(19.0), sx(240.0), sx(23.0)),
         COL_INK_PRIMARY,
     );
@@ -888,7 +888,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         RectF::new(sx(68.0), sx(40.0), sx(240.0), sx(16.0)),
         COL_INK_MUTED,
     );
-    let ver = "v0.2.0";
+    let ver = "v0.2.1";
     let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, ver) + 2.0;
     draw_text_cached(
         g,

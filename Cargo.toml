@@ -1,10 +1,10 @@
 [package]
-name = "cishoot"
-version = "0.2.0"
+name = "cishot"
+version = "0.2.1"
 edition = "2021"
 
 [[bin]]
-name = "cishoot"
+name = "cishot"
 path = "src/main.rs"
 
 [profile.release]

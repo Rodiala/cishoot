@@ -33,7 +33,7 @@ pub struct CaptureOptions {
     pub on_marker_size_changed: fn(u32),
 }
 
-const OVERLAY_CLASS: &str = "Cishoot.Overlay";
+const OVERLAY_CLASS: &str = "Cishot.Overlay";
 const TIMER_FRAME: usize = 1;
 const FRAME_MS: u32 = 16; // ~60 FPS pacing
 const TEXT_SIZE_STEP: i32 = 4;
@@ -260,7 +260,7 @@ pub fn start_capture_overlay(
         let capture = match DesktopCapture::capture_virtual_screen(opts.capture_cursor) {
             Ok(c) => c,
             Err(e) => {
-                on_notify("Cishoot error".into(), e, NIIF_ERROR);
+                on_notify("Cishot error".into(), e, NIIF_ERROR);
                 return;
             }
         };
@@ -271,7 +271,7 @@ pub fn start_capture_overlay(
         let vh = capture.height;
 
         let cname = wide(OVERLAY_CLASS);
-        let title = wide("Cishoot");
+        let title = wide("Cishot");
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cname.as_ptr(),
@@ -287,7 +287,7 @@ pub fn start_capture_overlay(
             ptr::null_mut(),
         );
         if hwnd == 0 {
-            on_notify("Cishoot error".into(), "CreateWindowExW failed".into(), NIIF_ERROR);
+            on_notify("Cishot error".into(), "CreateWindowExW failed".into(), NIIF_ERROR);
             return;
         }
 
@@ -1311,7 +1311,7 @@ unsafe fn do_copy() {
     let (bgra, w, h) = match composed {
         Ok(v) => v,
         Err(e) => {
-            notify("Cishoot error".into(), e, NIIF_ERROR);
+            notify("Cishot error".into(), e, NIIF_ERROR);
             return;
         }
     };
@@ -1330,10 +1330,10 @@ unsafe fn do_copy() {
             };
             on_sel_saved(sel_rect);
             close_overlay();
-            notify("Cishoot".into(), msg, NIIF_INFO);
+            notify("Cishot".into(), msg, NIIF_INFO);
         }
         Err(e) => {
-            notify("Cishoot copy failed".into(), e, NIIF_ERROR);
+            notify("Cishot copy failed".into(), e, NIIF_ERROR);
         }
     }
 }
@@ -1361,7 +1361,7 @@ unsafe fn do_save() {
     let (bgra, w, h) = match composed {
         Ok(v) => v,
         Err(e) => {
-            notify("Cishoot error".into(), e, NIIF_ERROR);
+            notify("Cishot error".into(), e, NIIF_ERROR);
             return;
         }
     };
@@ -1373,7 +1373,7 @@ unsafe fn do_save() {
     };
     if !dir.is_empty() {
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            notify("Cishoot error".into(), format!("Could not create save folder: {}", e), NIIF_ERROR);
+            notify("Cishot error".into(), format!("Could not create save folder: {}", e), NIIF_ERROR);
             return;
         }
     }
@@ -1390,10 +1390,10 @@ unsafe fn do_save() {
         Ok(()) => {
             on_sel_saved(sel_rect);
             close_overlay();
-            notify("Cishoot saved".into(), path_str, NIIF_INFO);
+            notify("Cishot saved".into(), path_str, NIIF_INFO);
         }
         Err(e) => {
-            notify("Cishoot save failed".into(), e, NIIF_ERROR);
+            notify("Cishot save failed".into(), e, NIIF_ERROR);
         }
     }
 }

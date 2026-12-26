@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/cishoot-logo.svg" width="84" height="84" alt="Cishoot logo">
+  <img src="assets/cishot-logo.svg" width="84" height="84" alt="Cishot logo">
 </p>
 
-<h1 align="center">Cishoot</h1>
+<h1 align="center">Cishot</h1>
 
 <p align="center">
   Lightweight Windows screenshot and annotation utility written in Rust with zero external crates.
@@ -21,7 +21,7 @@
 ## Preview
 
 <p align="center">
-  <img src="docs/images/preferences.png" width="540" alt="Cishoot Preferences window">
+  <img src="docs/images/preferences.png" width="540" alt="Cishot Preferences window">
 </p>
 
 | Outlined & movable text | Keycap hover tooltips |
@@ -40,7 +40,7 @@
 - **Reliable clipboard:** Encodes `CF_DIB` and `PNG` before opening the clipboard, retries on contention, and checks `GetClipboardSequenceNumber()`.
 - **Direct save:** `Ctrl+S` writes `Screenshot.png`, `Screenshot_1.png`, ... straight to `Pictures\Cishot` (or a custom folder) in lossless `PNG`, `BMP`, or quality-100 `JPEG`.
 - **Global hotkey:** Configurable via a low-level keyboard hook + `RegisterHotKey`.
-- **Optional admin mode:** Leave **Prioritize screenshot** off for standard privileges; turn it on to elevate Cishoot for Task Manager, admin windows, and open Preferences.
+- **Optional admin mode:** Leave **Prioritize screenshot** off for standard privileges; turn it on to elevate Cishot for Task Manager, admin windows, and open Preferences.
 - **Zero external dependencies:** Pure Win32 and GDI+ bindings compiled with `opt-level = "z"`, LTO, and stripped symbols.
 
 ## Shortcuts
@@ -56,7 +56,7 @@
 
 ## Install
 
-Download `Cishoot-Setup-0.2.0.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.1.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 
@@ -64,7 +64,7 @@ Requires Rust on Windows:
 
 ```powershell
 cargo build --release
-.\target\release\cishoot.exe
+.\target\release\cishot.exe
 ```
 
 Verify with clippy, unit tests, and the built-in self-test:
@@ -72,13 +72,13 @@ Verify with clippy, unit tests, and the built-in self-test:
 ```powershell
 cargo clippy --all-targets -- -D warnings
 cargo test
-.\target\release\cishoot.exe --selftest
+.\target\release\cishot.exe --selftest
 ```
 
 Build the installer (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-ISCC.exe installer\cishoot.iss
+ISCC.exe installer\cishot.iss
 ```
 
 ## Notes

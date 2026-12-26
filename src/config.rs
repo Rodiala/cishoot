@@ -127,6 +127,10 @@ impl Default for Config {
 }
 
 pub fn config_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("cishot").join("config.ini"))
+}
+
+fn legacy_config_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("cishoot").join("config.ini"))
 }
 
@@ -155,7 +159,10 @@ fn parse_rect(s: &str) -> Option<RECT> {
 
 pub fn load_config() -> Config {
     let mut cfg = Config::default();
-    if let Some(p) = config_path() {
+    let source = config_path()
+        .filter(|p| p.exists())
+        .or_else(legacy_config_path);
+    if let Some(p) = source {
         if let Ok(text) = fs::read_to_string(p) {
             for line in text.lines() {
                 let line = line.trim();

@@ -19,10 +19,10 @@ use config::{format_hotkey, load_config, save_config, Config};
 use overlay::CaptureOptions;
 use win32::*;
 
-const MAIN_CLASS: &str = "Cishoot.Main";
+const MAIN_CLASS: &str = "Cishot.Main";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const APP_NAME: &str = "Cishoot";
-const TASK_NAME: &str = "Cishoot";
+const APP_NAME: &str = "Cishot";
+const TASK_NAME: &str = "Cishot";
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
 const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
@@ -66,7 +66,7 @@ fn set_config(cfg: Config) {
 
 fn persist_config(cfg: &Config) {
     if let Err(err) = save_config(cfg) {
-        notify_balloon_raw("Cishoot config error".into(), err, NIIF_WARNING);
+        notify_balloon_raw("Cishot config error".into(), err, NIIF_WARNING);
     }
 }
 
@@ -246,7 +246,7 @@ fn set_elevated_logon_task(on: bool) -> bool {
   </Actions>\r\n\
 </Task>\r\n"
     );
-    let tmp = std::env::temp_dir().join("cishoot_task.xml");
+    let tmp = std::env::temp_dir().join("cishot_task.xml");
     let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
     for u in xml.encode_utf16() {
@@ -341,9 +341,9 @@ unsafe fn create_tray_icon() -> HICON {
 
 fn tray_tip_text(cfg: &Config) -> String {
     if cfg.hotkey_enabled {
-        format!("Cishoot ({})", format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk))
+        format!("Cishot ({})", format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk))
     } else {
-        "Cishoot".into()
+        "Cishot".into()
     }
 }
 
@@ -536,7 +536,7 @@ fn on_options_applied(mut new_cfg: Config, autostart: bool) {
             new_cfg.hotkey_vk = old_cfg.hotkey_vk;
             let _ = apply_hotkey(hwnd, &new_cfg);
             notify_balloon_raw(
-                "Cishoot hotkey conflict".into(),
+                "Cishot hotkey conflict".into(),
                 format!(
                     "{} is already used by another app (e.g. Lightshot/Snipaste). Previous hotkey kept.",
                     conflict_name
@@ -561,15 +561,15 @@ fn on_options_applied(mut new_cfg: Config, autostart: bool) {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             } else {
                 notify_balloon_raw(
-                    "Cishoot restart needed".into(),
-                    "Prioritize screenshot saved. Restart Cishoot as administrator to cover Task Manager.".into(),
+                    "Cishot restart needed".into(),
+                    "Prioritize screenshot saved. Restart Cishot as administrator to cover Task Manager.".into(),
                     NIIF_WARNING,
                 );
             }
         } else if dropped_prio {
             notify_balloon_raw(
                 "Prioritize screenshot off".into(),
-                "Elevated startup removed. Restart Cishoot to drop administrator access.".into(),
+                "Elevated startup removed. Restart Cishot to drop administrator access.".into(),
                 NIIF_INFO,
             );
         }
@@ -760,7 +760,7 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         },
         Annotation::Text {
             pos: (20.0, 130.0),
-            text: "Cishoot OK".into(),
+            text: "Cishot OK".into(),
             color: 0xFFFF_FFFF,
             size: 28.0,
         },
@@ -790,7 +790,7 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         lines.push(format!("PNG_STREAM OK: bytes={} magic=PNG", sz));
     }
 
-    let png_path = std::env::temp_dir().join("cishoot_selftest.png");
+    let png_path = std::env::temp_dir().join("cishot_selftest.png");
     let png_str = png_path.to_string_lossy().to_string();
     save_bgra_to_file_with_quality(&bgra, w, h, &png_str, 100)?;
     let png_bytes = fs::read(&png_path).map_err(|e| format!("read saved png failed: {}", e))?;
@@ -799,8 +799,8 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
     }
     lines.push(format!("SAVE_PNG OK: {} bytes={}", png_str, png_bytes.len()));
 
-    let jpg_low_path = std::env::temp_dir().join("cishoot_selftest_q20.jpg");
-    let jpg_high_path = std::env::temp_dir().join("cishoot_selftest_q95.jpg");
+    let jpg_low_path = std::env::temp_dir().join("cishot_selftest_q20.jpg");
+    let jpg_high_path = std::env::temp_dir().join("cishot_selftest_q95.jpg");
     save_bgra_to_file_with_quality(&bgra, w, h, &jpg_low_path.to_string_lossy(), 20)?;
     save_bgra_to_file_with_quality(&bgra, w, h, &jpg_high_path.to_string_lossy(), 95)?;
     let low_bytes = fs::read(&jpg_low_path).map_err(|e| format!("read jpg q20 failed: {}", e))?;
@@ -904,7 +904,7 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
                 GdipDisposeImage(bmp);
             }
         }
-        let prev_path = std::env::temp_dir().join("cishoot_text_preview.png");
+        let prev_path = std::env::temp_dir().join("cishot_text_preview.png");
         save_bgra_to_file_with_quality(&preview_bgra, pw, ph, &prev_path.to_string_lossy(), 100)?;
         lines.push(format!("TEXT_PREVIEW OK: {}", prev_path.to_string_lossy()));
     }
@@ -983,7 +983,7 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
                 GdipDisposeImage(bmp);
             }
         }
-        let tt_path = std::env::temp_dir().join("cishoot_tooltip_preview.png");
+        let tt_path = std::env::temp_dir().join("cishot_tooltip_preview.png");
         save_bgra_to_file_with_quality(&tt_bgra, pw, ph, &tt_path.to_string_lossy(), 100)?;
         lines.push(format!("TOOLTIP_PREVIEW OK: {}", tt_path.to_string_lossy()));
     }
@@ -1001,10 +1001,10 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
             save_dir: r"C:\Users\User\Pictures\Cishot".into(),
             ..Default::default()
         };
-        let opt_path = std::env::temp_dir().join("cishoot_options_preview.png");
+        let opt_path = std::env::temp_dir().join("cishot_options_preview.png");
         options::render_options_preview(&opt_path.to_string_lossy(), &preview_cfg, true, false, false, 1.25)?;
         lines.push(format!("OPTIONS_PREVIEW OK: {}", opt_path.to_string_lossy()));
-        let opt_info_path = std::env::temp_dir().join("cishoot_options_info_preview.png");
+        let opt_info_path = std::env::temp_dir().join("cishot_options_info_preview.png");
         options::render_options_preview(&opt_info_path.to_string_lossy(), &preview_cfg, true, true, false, 1.25)?;
         lines.push(format!("OPTIONS_INFO_PREVIEW OK: {}", opt_info_path.to_string_lossy()));
     }
@@ -1044,7 +1044,7 @@ fn main() {
 
         // Single-instance guard (skip during --selftest; wait briefly on --restart)
         let _mutex = if !selftest {
-            let mutex_name = wide("Local\\CishootSingleInstance");
+            let mutex_name = wide("Local\\CishotSingleInstance");
             let mut m = 0;
             let attempts = if restart { 30 } else { 1 };
             for i in 0..attempts {
@@ -1107,7 +1107,7 @@ fn main() {
         overlay::register_overlay_class(hinst);
         options::register_options_class(hinst);
 
-        let title = wide("Cishoot");
+        let title = wide("Cishot");
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             cname.as_ptr(),
@@ -1126,7 +1126,7 @@ fn main() {
         set_main_hwnd(hwnd);
 
         if selftest {
-            let log_path = std::env::temp_dir().join("cishoot_selftest.log");
+            let log_path = std::env::temp_dir().join("cishot_selftest.log");
             let code = match run_selftest(hwnd) {
                 Ok(report) => {
                     let _ = fs::write(&log_path, format!("PASS\n{}\n", report));
@@ -1164,13 +1164,13 @@ fn main() {
             let hk_name = format_hotkey(cfg.hotkey_mods, cfg.hotkey_vk);
             if ok {
                 notify_balloon(
-                    "Cishoot ready".into(),
+                    "Cishot ready".into(),
                     format!("Press {} to capture all monitors. Reliable DIB+PNG clipboard enabled.", hk_name),
                     NIIF_INFO,
                 );
             } else {
                 notify_balloon_raw(
-                    "Cishoot hotkey conflict".into(),
+                    "Cishot hotkey conflict".into(),
                     format!("{} is busy (e.g. Lightshot/Snipaste). Open Tray > Options... to pick another hotkey.", hk_name),
                     NIIF_WARNING,
                 );
