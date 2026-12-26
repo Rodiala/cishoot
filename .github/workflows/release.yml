@@ -52,9 +52,38 @@ jobs:
           name: cishot-windows-installer
           path: dist/Cishot-Setup-*.exe
 
+      - name: Prepare release notes
+        id: notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notesPath = "$env:RUNNER_TEMP\release_notes.md"
+          $found = $false
+          if (Test-Path "CHANGELOG.md") {
+            $capture = $false
+            $buf = @()
+            foreach ($line in Get-Content -Path "CHANGELOG.md" -Encoding utf8) {
+              if ($line -match "^##\s+$([regex]::Escape($tag))(\s|$)") {
+                $capture = $true
+                continue
+              }
+              if ($capture -and $line -match "^##\s+") { break }
+              if ($capture) { $buf += $line }
+            }
+            $body = ($buf -join "`n").Trim()
+            if ($body) {
+              Set-Content -Path $notesPath -Value $body -Encoding utf8
+              $found = $true
+            }
+          }
+          "has_notes=$($found.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/Cishot-Setup-*.exe
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && steps.notes.outputs.notes_path || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}

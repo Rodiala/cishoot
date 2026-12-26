@@ -1211,6 +1211,16 @@ fn is_editing_inline(st: &OverlayState) -> bool {
     st.text_active || st.instruction_edit_idx.is_some()
 }
 
+fn is_drawn_annotation_valid(ann: &Annotation) -> bool {
+    match ann {
+        Annotation::Blur { start, end, .. } => {
+            (end.0 - start.0).abs() >= 3.0 && (end.1 - start.1).abs() >= 3.0
+        }
+        Annotation::Instruction { tail, .. } => tail.is_some(),
+        _ => true,
+    }
+}
+
 const INSTRUCTION_TAIL_HIT_R: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1225,11 +1235,11 @@ struct TailHandleStyle {
 
 fn instruction_tail_handle_style(
     tool: Tool,
-    editing_inline: bool,
+    hide_handles: bool,
     is_dragged: bool,
     is_hovered: bool,
 ) -> Option<TailHandleStyle> {
-    if !can_move_instruction(tool) || editing_inline {
+    if !can_move_instruction(tool) || hide_handles {
         return None;
     }
     if is_dragged {
@@ -2169,41 +2179,43 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                 }
             }
         }
-        let editing_inline = is_editing_inline(st);
+        let hide_handles = st.text_active;
         for (idx, ann) in st.annotations.iter().enumerate() {
             let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
             let is_dragged =
                 st.drag == DragMode::MovingInstructionTail && st.drag_instruction_idx == Some(idx);
             let is_hovered = st.drag == DragMode::None && st.hover_instruction_tail == Some(idx);
             if let Some(style) =
-                instruction_tail_handle_style(st.tool, editing_inline, is_dragged, is_hovered)
+                instruction_tail_handle_style(st.tool, hide_handles, is_dragged, is_hovered)
             {
                 draw_instruction_tail_handle(g, *t, style);
             }
         }
         if let Some(active) = &st.active_ann {
-            draw_annotation_preview_glow(g, active);
-            render_annotations_with_context(
-                g,
-                std::slice::from_ref(active),
-                &RenderContext {
-                    ox: 0.0,
-                    oy: 0.0,
-                    src,
-                    crop: None,
-                    hide_instruction_idx: None,
-                    hide_text_idx: None,
-                    draw_instruction_bubbles: false,
-                },
-            );
-            if let Annotation::Blur { start, end, .. } = active {
-                let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
-                let frame_rc = RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
-                stroke_round_dashed(g, frame_rc, 1.0, 0xCC_FFFFFF, 1.2, 0.0);
-                stroke_round_dashed(g, frame_rc, 1.0, 0xCC_111115, 1.2, 3.0);
-            } else if let Annotation::Instruction { tail: Some(t), .. } = active {
-                if let Some(style) = instruction_tail_handle_style(st.tool, false, true, false) {
-                    draw_instruction_tail_handle(g, *t, style);
+            if !matches!(active, Annotation::Instruction { tail: None, .. }) {
+                draw_annotation_preview_glow(g, active);
+                render_annotations_with_context(
+                    g,
+                    std::slice::from_ref(active),
+                    &RenderContext {
+                        ox: 0.0,
+                        oy: 0.0,
+                        src,
+                        crop: None,
+                        hide_instruction_idx: None,
+                        hide_text_idx: None,
+                        draw_instruction_bubbles: false,
+                    },
+                );
+                if let Annotation::Blur { start, end, .. } = active {
+                    let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
+                    let frame_rc = RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
+                    stroke_round_dashed(g, frame_rc, 1.0, 0xCC_FFFFFF, 1.2, 0.0);
+                    stroke_round_dashed(g, frame_rc, 1.0, 0xCC_111115, 1.2, 3.0);
+                } else if let Annotation::Instruction { tail: Some(t), .. } = active {
+                    if let Some(style) = instruction_tail_handle_style(st.tool, false, true, false) {
+                        draw_instruction_tail_handle(g, *t, style);
+                    }
                 }
             }
         }
@@ -3439,10 +3451,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             || st.drag == DragMode::MovingInstruction
                             || st.drag == DragMode::MovingInstructionTail
                             || (st.drag == DragMode::None
-                                && !is_editing_inline(st)
-                                && (st.hover_text.is_some()
-                                    || st.hover_instruction.is_some()
-                                    || st.hover_instruction_tail.is_some()))
+                                && !st.text_active
+                                && (st.hover_instruction_tail.is_some()
+                                    || (!is_editing_inline(st)
+                                        && (st.hover_text.is_some()
+                                            || st.hover_instruction.is_some()))))
                         {
                             SetCursor(LoadCursorW(0, IDC_SIZEALL));
                             return true;
@@ -3787,7 +3800,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 && new_cp_hover.is_none()
                                 && !over_resize
                                 && new_hover_instruction.is_none()
-                                && !is_editing_inline(st)
+                                && !st.text_active
                                 && can_move_instruction(st.tool)
                             {
                                 hit_test_instruction_tail(&st.annotations, x, y)
@@ -3976,14 +3989,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if st.drag != DragMode::None {
                     if st.drag == DragMode::Drawing {
                         if let Some(ann) = st.active_ann.take() {
-                            let is_valid = match &ann {
-                                Annotation::Blur { start, end, .. } => {
-                                    (end.0 - start.0).abs() >= 3.0 && (end.1 - start.1).abs() >= 3.0
-                                }
-                                _ => true,
-                            };
                             let is_instruction = matches!(ann, Annotation::Instruction { .. });
-                            if is_valid {
+                            if is_drawn_annotation_valid(&ann) {
                                 let new_idx = st.annotations.len();
                                 st.annotations.push(ann);
                                 st.ann_anim.push(0.0);
@@ -4657,6 +4664,38 @@ mod tests {
         assert_eq!(instruction_tail_handle_style(Tool::Arrow, false, false, false), None);
         assert_eq!(instruction_tail_handle_style(Tool::Text, false, false, false), None);
         assert_eq!(instruction_tail_handle_style(Tool::Instruction, true, false, false), None);
+    }
+
+    #[test]
+    fn drawn_instruction_requires_dragged_arrow_tail() {
+        let click_only = Annotation::Instruction {
+            num: 1,
+            pos: (100.0, 100.0),
+            tail: None,
+            color: 0xFFFF_3B30,
+            comment: String::new(),
+        };
+        let dragged = Annotation::Instruction {
+            num: 1,
+            pos: (100.0, 100.0),
+            tail: Some((150.0, 130.0)),
+            color: 0xFFFF_3B30,
+            comment: String::new(),
+        };
+        assert!(!is_drawn_annotation_valid(&click_only));
+        assert!(is_drawn_annotation_valid(&dragged));
+        assert!(!is_drawn_annotation_valid(&Annotation::Blur {
+            start: (10.0, 10.0),
+            end: (12.0, 20.0),
+            color: 0,
+            mode: BlurMode::Mosaic,
+        }));
+        assert!(is_drawn_annotation_valid(&Annotation::Blur {
+            start: (10.0, 10.0),
+            end: (20.0, 20.0),
+            color: 0,
+            mode: BlurMode::Mosaic,
+        }));
     }
 
     #[test]

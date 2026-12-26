@@ -44,23 +44,48 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 pub fn clean_release_notes(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in body.lines() {
-        let mut line = raw.trim().to_string();
-        if line.is_empty() || line == "---" {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "---" {
             continue;
         }
-        if line.starts_with('#') {
-            line = line.trim_start_matches('#').trim().to_string();
-            if line.is_empty() {
-                continue;
-            }
+        let is_heading = trimmed.starts_with('#');
+        let mut line = if is_heading {
+            trimmed.trim_start_matches('#').trim().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let lower_head = line.replace("**", "").trim().to_ascii_lowercase();
+        if lower_head.starts_with("new contributors") {
+            break;
+        }
+        if is_heading && (line.is_empty() || lower_head == "what's changed") {
+            continue;
         }
         if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            line = format!("• {}", rest.trim());
+            let mut item = rest.trim().to_string();
+            if let Some((head, tail)) = item.rsplit_once(" in ") {
+                if tail.trim().starts_with("https://") || tail.trim().starts_with("http://") {
+                    item = head.trim_end().to_string();
+                }
+            }
+            if let Some((head, tail)) = item.rsplit_once(" by @") {
+                if !tail.contains(' ') {
+                    item = head.trim_end().to_string();
+                }
+            }
+            line = format!("• {}", item);
         }
-        let cleaned = line.replace("**", "").replace('`', "");
-        if !cleaned.is_empty() {
-            out.push(cleaned);
+        let cleaned = line.replace("**", "").replace('`', "").trim().to_string();
+        let lower = cleaned.to_ascii_lowercase();
+        if cleaned.is_empty()
+            || lower.starts_with("full changelog")
+            || lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || cleaned == "•"
+        {
+            continue;
         }
+        out.push(cleaned);
     }
     if out.is_empty() {
         out.push("Bug fixes and improvements.".into());
@@ -478,5 +503,23 @@ mod tests {
             }]
         }"#;
         assert!(parse_release_json(bad).is_err());
+    }
+
+    #[test]
+    fn clean_release_notes_strips_changelog_links_and_boilerplate() {
+        assert_eq!(
+            clean_release_notes(
+                "**Full Changelog**: https://github.com/Rodiala/cishoot/compare/v0.2.2...v0.2.3"
+            ),
+            vec!["Bug fixes and improvements."]
+        );
+        let auto = "## What's Changed\r\n* Fix tip handle visibility by @Rodiala in https://github.com/Rodiala/cishoot/pull/1\r\n* Ignore click-only instructions\r\n## New Contributors\r\n* @someone made their first contribution\r\n**Full Changelog**: https://github.com/Rodiala/cishoot/compare/v0.2.3...v0.2.4";
+        assert_eq!(
+            clean_release_notes(auto),
+            vec![
+                "• Fix tip handle visibility",
+                "• Ignore click-only instructions",
+            ]
+        );
     }
 }

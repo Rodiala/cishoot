@@ -21,44 +21,52 @@
 ## Preview
 
 <p align="center">
-  <img src="docs/images/capture-toolbar.png" width="760" alt="Cishot capture selection overlay showing the edit toolbar, action bar, and annotations">
+  <img src="docs/images/capture-toolbar.png" width="760" alt="Cishot capture selection overlay showing Blur, Instruction, Arrow, Text, and toolbar controls">
 </p>
 
-| Outlined & movable text | Keycap hover tooltips |
+| Multi-shot strip (`A`–`Z`) | Combined sheet layout |
 | :---: | :---: |
-| <img src="docs/images/annotations-text.png" alt="Outlined Geist text annotations, edit caret, arrow, and rectangle"> | <img src="docs/images/tooltips.png" alt="Toolbar hover tooltips with keyboard shortcut keycaps"> |
+| <img src="docs/images/shot-set.png" alt="Floating Shot set strip with One image and Files copy modes"> | <img src="docs/images/combined-sheet.png" alt="DPI-normalized combined screenshot sheet"> |
 
-<p align="center">
-  <img src="docs/images/preferences.png" width="540" alt="Cishot Preferences window">
-</p>
+| Instruction tip handles (overlay only) | Movable outlined text |
+| :---: | :---: |
+| <img src="docs/images/instruction-handles.png" alt="Instruction arrow-tip grab handles shown in overlay and omitted on export"> | <img src="docs/images/annotations-text.png" alt="Outlined Geist text annotations, edit caret, arrow, and rectangle"> |
+
+| Keycap hover tooltips | Preferences & built-in updates |
+| :---: | :---: |
+| <img src="docs/images/tooltips.png" alt="Toolbar hover tooltips with keyboard shortcut keycaps"> | <img src="docs/images/preferences.png" width="440" alt="Cishot Preferences with Auto-close shot set and What's new update panel"> |
 
 ## Features
 
-- **Continue where your screenshot folder left off:** Detects the active `<prefix>_<number>` pattern among image files in your save folder (for example, `Screenshot_1155.png` continues to `Screenshot_1156.png`; `ss_1.png` continues to `ss_2.png`, `ss_3.png`), preserving zero-padding when used and falling back to `Screenshot.png` in an empty folder.
-- **Multi-monitor capture:** Native physical pixels (`Per-Monitor DPI Aware v2`) across all displays.
-- **Annotation toolbar:** Pen, Blur (irreversible outer-ring mosaic or solid fill), Instruction (numbered badges with optional pointer arrows and comment bubbles), Line, Arrow, Rectangle, Marker, Text, color palette, Undo, and per-tool size control (`- N +`).
-- **Multi-screenshot sets (Strip):** Click **Add to set** (`+`) to collect shots `A`–`Z` in a floating Obsidian Dark strip, then **Copy all** or **Save** as an **Album** (`CF_HDROP` file list for Telegram/Discord/WhatsApp) or joined into **One image** with DPI-normalized `Screenshot A`, `B`, ... layout.
-- **Movable outlined text:** Background-free Geist text with contrast outline; press `Enter` to commit, then drag to reposition.
-- **Reliable clipboard:** Encodes `CF_DIB` and `PNG` before opening the clipboard, retries on contention, and checks `GetClipboardSequenceNumber()`.
-- **Direct save:** `Ctrl+S` writes immediately to `Pictures\Cishot` (or a custom folder) in lossless `PNG`, `BMP`, or quality-100 `JPEG`.
-- **Global hotkey:** Configurable via a low-level keyboard hook + `RegisterHotKey`.
-- **Optional admin mode:** Leave **Prioritize screenshot** off for standard privileges; turn it on to elevate Cishot for Task Manager, admin windows, and open Preferences.
+- **Multi-monitor capture:** Native physical pixels (`Per-Monitor DPI Aware v2`) across all displays, with optional mouse cursor capture and remembered selection area.
+- **Smart file numbering:** Detects the active `<prefix>_<number>` pattern in your save folder (e.g., `Screenshot_1155.png` → `Screenshot_1156.png`; `ss_1.png` → `ss_2.png`), preserving zero-padding and falling back to `Screenshot.png`.
+- **Annotation toolbar:**
+  - **Pen, Line, Arrow, Rectangle, Marker** with color palette, **Undo**, and per-tool size control (`- N +`, mouse wheel, or `Ctrl +/-`).
+  - **Blur:** Irreversible outer-ring mosaic or solid fill to redact sensitive details before copy or save.
+  - **Instruction:** Drag out an arrow to place a numbered callout (`1`–`26`+) with an optional comment bubble. An overlay-only circular handle appears immediately at the arrow tip for repositioning and is never exported. Clicking once without dragging skips creating an instruction.
+  - **Text:** Background-free Geist text with contrast outline. Press `Enter` to commit, drag to move, or double-click existing text to edit in place.
+- **Multi-screenshot sets (Shot set):** Click **Add to set** (`+`) to collect shots `A`–`Z` in a floating Obsidian Dark strip. Copy or save as **Files** (`CF_HDROP` album for Telegram, Discord, or WhatsApp) or join into **One image** (`Auto`, `Vertical`, or `Horizontal`, DPI-normalized). Optionally auto-close the set after copy or save.
+- **In-app GitHub updates:** Check for updates directly in **Preferences**, view concise **What's new** notes without leaving the dialog, monitor download progress, and install silently with automatic relaunch.
+- **Reliable clipboard & direct save:** Encodes `CF_DIB` and `PNG` before opening the clipboard, retries on contention, and verifies `GetClipboardSequenceNumber()`. `Ctrl+S` writes immediately in lossless `PNG`, `BMP`, or max-quality `JPEG`.
+- **Global hotkey & optional admin mode:** Configurable shortcut via low-level keyboard hook + `RegisterHotKey`. Keep **Prioritize screenshot** off for standard privileges, or enable it to capture Task Manager and elevated windows.
 - **Zero external dependencies:** Pure Win32 and GDI+ bindings compiled with `opt-level = "z"`, LTO, and stripped symbols.
 
 ## Shortcuts
 
-| Key | Action |
+| Input | Action |
 | --- | --- |
 | `F1` (configurable) | Start capture |
 | `Ctrl+A` | Select entire virtual screen |
 | `Ctrl+C` / `Enter` | Copy selection to clipboard |
 | `Ctrl+S` | Save selection to folder |
 | `Ctrl+Z` | Undo last annotation |
-| `Esc` | Cancel capture or close picker |
+| `Mouse wheel` / `Ctrl +/-` | Adjust active tool size |
+| `Double-click` | Edit existing text or instruction comment |
+| `Esc` / `Right-click` | Cancel capture or close picker |
 
 ## Install
 
-Download `Cishot-Setup-0.2.3.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.4.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 
@@ -85,4 +93,5 @@ ISCC.exe installer\cishot.iss
 
 ## Notes
 
+- Release highlights live in [CHANGELOG.md](CHANGELOG.md) and populate both GitHub Releases and the Preferences **What's new** card.
 - Bundled `Geist` font files in `assets/fonts/` are licensed under the SIL Open Font License ([OFL.txt](assets/fonts/OFL.txt)).
