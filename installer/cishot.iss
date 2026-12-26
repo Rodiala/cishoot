@@ -1,5 +1,5 @@
 #define MyAppName "Cishot"
-#define MyAppVersion "0.2.4"
+#define MyAppVersion "0.2.5"
 #define MyAppPublisher "Rodiala"
 #define MyAppExeName "cishot.exe"
 

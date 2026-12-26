@@ -75,6 +75,10 @@ pub const DEFAULT_MARKER_SIZE: u32 = 28;
 pub const MIN_MARKER_SIZE: u32 = 12;
 pub const MAX_MARKER_SIZE: u32 = 64;
 
+pub const DEFAULT_INSTRUCTION_SIZE: u32 = 40;
+pub const MIN_INSTRUCTION_SIZE: u32 = 24;
+pub const MAX_INSTRUCTION_SIZE: u32 = 72;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_enabled: bool,
@@ -94,6 +98,8 @@ pub struct Config {
     pub text_size: u32,
     pub stroke_size: u32,
     pub marker_size: u32,
+    pub instruction_size: u32,
+    pub pending_update_from: Option<String>,
 }
 
 pub fn default_save_dir() -> String {
@@ -223,6 +229,8 @@ impl Default for Config {
             text_size: DEFAULT_TEXT_SIZE,
             stroke_size: DEFAULT_STROKE_SIZE,
             marker_size: DEFAULT_MARKER_SIZE,
+            instruction_size: DEFAULT_INSTRUCTION_SIZE,
+            pending_update_from: None,
         }
     }
 }
@@ -345,6 +353,14 @@ pub fn load_config() -> Config {
                             cfg.marker_size = sz.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
                         }
                     }
+                    "instruction_size" => {
+                        if let Ok(sz) = v.parse::<u32>() {
+                            cfg.instruction_size = sz.clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE);
+                        }
+                    }
+                    "pending_update_from" if !v.is_empty() => {
+                        cfg.pending_update_from = Some(v.to_string());
+                    }
                     _ => {}
                 }
             }
@@ -364,8 +380,12 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         Some(r) => format!("last_sel={},{},{},{}\n", r.left, r.top, r.right, r.bottom),
         None => String::new(),
     };
+    let pending_update_line = match cfg.pending_update_from.as_deref().filter(|s| !s.is_empty()) {
+        Some(v) => format!("pending_update_from={}\n", v),
+        None => String::new(),
+    };
     let body = format!(
-        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\n",
+        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\nauto_close_shot_set={}\nsheet_layout={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\ninstruction_size={}\n{}",
         cfg.hotkey_enabled,
         cfg.hotkey_mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
         cfg.hotkey_vk,
@@ -383,6 +403,8 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         cfg.text_size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
         cfg.stroke_size.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE),
         cfg.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
+        cfg.instruction_size.clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE),
+        pending_update_line,
     );
     fs::write(p, body).map_err(|e| format!("write config failed: {}", e))
 }

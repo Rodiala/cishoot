@@ -7,6 +7,7 @@ mod options;
 mod overlay;
 mod session;
 mod strip;
+mod toast;
 mod updater;
 mod win32;
 
@@ -87,8 +88,17 @@ fn reacquire_instance_mutex() {
 }
 
 fn on_install_update(installer_path: &std::path::Path) -> Result<(), String> {
+    let mut cfg = get_config();
+    cfg.pending_update_from = Some(updater::CURRENT_VERSION.to_string());
+    persist_config(&cfg);
+    set_config(cfg);
+
     release_instance_mutex();
     if let Err(err) = updater::launch_silent_installer(installer_path) {
+        let mut rollback = get_config();
+        rollback.pending_update_from = None;
+        persist_config(&rollback);
+        set_config(rollback);
         reacquire_instance_mutex();
         return Err(err);
     }
@@ -186,6 +196,13 @@ fn on_stroke_size_changed(size: u32) {
 fn on_marker_size_changed(size: u32) {
     let mut cfg = get_config();
     cfg.marker_size = size.clamp(config::MIN_MARKER_SIZE, config::MAX_MARKER_SIZE);
+    persist_config(&cfg);
+    set_config(cfg);
+}
+
+fn on_instruction_size_changed(size: u32) {
+    let mut cfg = get_config();
+    cfg.instruction_size = size.clamp(config::MIN_INSTRUCTION_SIZE, config::MAX_INSTRUCTION_SIZE);
     persist_config(&cfg);
     set_config(cfg);
 }
@@ -608,6 +625,8 @@ fn merge_options_cfg(old_cfg: &Config, mut incoming: Config) -> Config {
     incoming.text_size = old_cfg.text_size;
     incoming.stroke_size = old_cfg.stroke_size;
     incoming.marker_size = old_cfg.marker_size;
+    incoming.instruction_size = old_cfg.instruction_size;
+    incoming.pending_update_from = old_cfg.pending_update_from.clone();
     incoming
 }
 
@@ -687,12 +706,14 @@ unsafe fn start_capture(hwnd: HWND) {
         text_size: cfg.text_size,
         stroke_size: cfg.stroke_size,
         marker_size: cfg.marker_size,
+        instruction_size: cfg.instruction_size,
         set_count: strip::snapshot_count(),
         on_selection_saved,
         on_color_changed,
         on_text_size_changed,
         on_stroke_size_changed,
         on_marker_size_changed,
+        on_instruction_size_changed,
         on_add_to_set,
         on_overlay_closed,
     };
@@ -1130,6 +1151,9 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let inst_path = std::env::temp_dir().join("cishot_instruction_preview.png");
         overlay::render_instruction_handle_preview(&inst_path.to_string_lossy())?;
         lines.push(format!("INSTRUCTION_PREVIEW OK: {}", inst_path.to_string_lossy()));
+        let toast_path = std::env::temp_dir().join("cishot_update_toast_preview.png");
+        toast::render_toast_preview(&toast_path.to_string_lossy(), "0.2.4", updater::CURRENT_VERSION)?;
+        lines.push(format!("UPDATE_TOAST_PREVIEW OK: {}", toast_path.to_string_lossy()));
     }
 
     lines.push(format!(
@@ -1228,6 +1252,7 @@ fn main() {
         overlay::register_overlay_class(hinst);
         options::register_options_class(hinst);
         strip::register_strip_class(hinst);
+        toast::register_toast_class(hinst);
 
         let title = wide("Cishot");
         let hwnd = CreateWindowExW(
@@ -1314,6 +1339,16 @@ fn main() {
             }
         }
 
+        if let Some(from_ver) = cfg.pending_update_from.clone() {
+            let mut cleared = get_config();
+            cleared.pending_update_from = None;
+            persist_config(&cleared);
+            set_config(cleared);
+            if !from_ver.is_empty() && from_ver != updater::CURRENT_VERSION {
+                toast::show_update_toast(hinst, hwnd, &from_ver, updater::CURRENT_VERSION);
+            }
+        }
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -1356,6 +1391,8 @@ mod tests {
             text_size: 40,
             stroke_size: 10,
             marker_size: 36,
+            instruction_size: 52,
+            pending_update_from: Some("0.2.4".into()),
             auto_close_shot_set: false,
             ..Default::default()
         };
@@ -1368,6 +1405,8 @@ mod tests {
             text_size: 28,
             stroke_size: 6,
             marker_size: 28,
+            instruction_size: 40,
+            pending_update_from: None,
             ..Default::default()
         };
         let merged = merge_options_cfg(&old, incoming);
@@ -1379,5 +1418,7 @@ mod tests {
         assert_eq!(merged.text_size, 40);
         assert_eq!(merged.stroke_size, 10);
         assert_eq!(merged.marker_size, 36);
+        assert_eq!(merged.instruction_size, 52);
+        assert_eq!(merged.pending_update_from.as_deref(), Some("0.2.4"));
     }
 }

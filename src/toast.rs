@@ -1,0 +1,673 @@
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr;
+use std::time::Instant;
+
+use crate::capture::{
+    create_geist_font, create_typographic_format, fill_round, save_bgra_to_file_with_quality,
+    stroke_round,
+};
+use crate::win32::*;
+
+const TOAST_CLASS: &str = "Cishot.UpdateToast";
+const TIMER_TOAST: usize = 1;
+const FRAME_MS: u32 = 16;
+
+const ENTER_MS: u64 = 240;
+const AUTO_CLOSE_MS: u64 = 5000;
+const EXIT_MS: u64 = 220;
+
+// Logical dimensions (scaled by monitor DPI)
+const SHADOW_PAD: f32 = 10.0;
+const CARD_W: f32 = 340.0;
+const CARD_H: f32 = 74.0;
+const WIN_W: f32 = CARD_W + SHADOW_PAD * 2.0;
+const WIN_H: f32 = CARD_H + SHADOW_PAD * 2.0;
+const MARGIN_EDGE: f32 = 16.0;
+const CARD_RADIUS: f32 = 11.0;
+
+// Obsidian Dark tokens matching DESIGN.md & strip.rs
+const COL_SURFACE: u32 = 0xFF_1E1E26;
+const COL_HAIRLINE: u32 = 0xFF_383847;
+const COL_WELL_DEEP: u32 = 0xFF_14141A;
+const COL_SURFACE_HOVER: u32 = 0xFF_353544;
+const COL_INK_PRIMARY: u32 = 0xFF_F5F5F7;
+const COL_INK_SECONDARY: u32 = 0xFF_B6B6C2;
+const COL_OK_BG: u32 = 0xFF_166534;
+const COL_OK_BORDER: u32 = 0xFF_22C55E;
+const COL_OK_TEXT: u32 = 0xFF_DCFCE7;
+
+const CLOSE_BOX: (f32, f32, f32, f32) = (
+    SHADOW_PAD + CARD_W - 34.0,
+    SHADOW_PAD + 10.0,
+    24.0,
+    24.0,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToastAnim {
+    alpha: u8,
+    slide_px: f32,
+    progress: f32,
+    done: bool,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn toast_anim_state(elapsed_ms: u64, closing_at_ms: Option<u64>) -> ToastAnim {
+    let progress = (1.0 - (elapsed_ms as f32 / AUTO_CLOSE_MS as f32)).clamp(0.0, 1.0);
+    if let Some(start) = closing_at_ms {
+        let dt = elapsed_ms.saturating_sub(start);
+        if dt >= EXIT_MS {
+            return ToastAnim {
+                alpha: 0,
+                slide_px: 14.0,
+                progress,
+                done: true,
+            };
+        }
+        let t = ease_out_cubic(dt as f32 / EXIT_MS as f32);
+        return ToastAnim {
+            alpha: ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8,
+            slide_px: 14.0 * t,
+            progress,
+            done: false,
+        };
+    }
+    if elapsed_ms >= AUTO_CLOSE_MS + EXIT_MS {
+        return ToastAnim {
+            alpha: 0,
+            slide_px: 14.0,
+            progress: 0.0,
+            done: true,
+        };
+    }
+    if elapsed_ms >= AUTO_CLOSE_MS {
+        let t = ease_out_cubic((elapsed_ms - AUTO_CLOSE_MS) as f32 / EXIT_MS as f32);
+        return ToastAnim {
+            alpha: ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8,
+            slide_px: 14.0 * t,
+            progress: 0.0,
+            done: false,
+        };
+    }
+    if elapsed_ms < ENTER_MS {
+        let t = ease_out_cubic(elapsed_ms as f32 / ENTER_MS as f32);
+        return ToastAnim {
+            alpha: (t * 255.0).round().clamp(0.0, 255.0) as u8,
+            slide_px: 18.0 * (1.0 - t),
+            progress,
+            done: false,
+        };
+    }
+    ToastAnim {
+        alpha: 255,
+        slide_px: 0.0,
+        progress,
+        done: false,
+    }
+}
+
+struct ToastState {
+    hwnd: HWND,
+    title: String,
+    subtitle: String,
+    scale: f32,
+    anchor_x: i32,
+    anchor_y: i32,
+    win_w: i32,
+    win_h: i32,
+    started: Instant,
+    closing_at_ms: Option<u64>,
+    hover_close: bool,
+    tracking_leave: bool,
+    last_bar_px: i32,
+    last_hover: bool,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    raw_buf: Vec<u8>,
+}
+
+thread_local! {
+    static TOAST: RefCell<Option<ToastState>> = const { RefCell::new(None) };
+}
+
+pub fn register_toast_class(hinst: HINSTANCE) {
+    unsafe {
+        let cname = wide(TOAST_CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: toast_proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: 0,
+            hCursor: LoadCursorW(0, IDC_ARROW),
+            hbrBackground: 0,
+            lpszMenuName: ptr::null(),
+            lpszClassName: cname.as_ptr(),
+            hIconSm: 0,
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+fn premultiply_bgra_into(src: &[u8], dst: *mut u8) {
+    if dst.is_null() {
+        return;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, src.len()) };
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+        let a = s[3] as u32;
+        d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
+        d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
+        d[2] = ((s[2] as u32 * a + 127) / 255) as u8;
+        d[3] = a as u8;
+    }
+}
+
+unsafe fn paint_toast_surface(
+    g: *mut GpGraphics,
+    title: &str,
+    subtitle: &str,
+    progress: f32,
+    hover_close: bool,
+    scale: f32,
+) {
+    let sx = |v: f32| v * scale;
+    let lw = (1.0 * scale).max(1.0);
+    let cx = sx(SHADOW_PAD);
+    let cy = sx(SHADOW_PAD);
+    let cw = sx(CARD_W);
+    let ch = sx(CARD_H);
+    let rad = sx(CARD_RADIUS);
+
+    // Soft outer drop shadow (per-pixel alpha)
+    fill_round(g, cx - sx(1.0), cy + sx(4.0), cw + sx(2.0), ch + sx(2.0), rad + sx(1.5), 0x22_000000);
+    fill_round(g, cx, cy + sx(2.0), cw, ch + sx(1.0), rad + sx(0.5), 0x34_000000);
+
+    // Card fill & border
+    fill_round(g, cx, cy, cw, ch, rad, COL_SURFACE);
+    let card_rc = RectF::new(cx, cy, cw, ch);
+    stroke_round(g, card_rc, rad, COL_HAIRLINE, lw);
+
+    // Top sheen inside card
+    let mut sheen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0x18_FFFFFF, lw, UnitPixel, &mut sheen) == 0 && !sheen.is_null() {
+        GdipDrawLine(g, sheen, cx + rad, cy + lw, cx + cw - rad, cy + lw);
+        GdipDeletePen(sheen);
+    }
+
+    // Left emerald check badge
+    let bd = sx(32.0);
+    let bx = cx + sx(14.0);
+    let by = cy + sx(18.0);
+    let mut fbr: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(COL_OK_BG, &mut fbr) == 0 && !fbr.is_null() {
+        GdipFillEllipse(g, fbr, bx, by, bd, bd);
+        GdipDeleteBrush(fbr);
+    }
+    let mut bpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(COL_OK_BORDER, (1.4 * scale).max(1.2), UnitPixel, &mut bpen) == 0 && !bpen.is_null() {
+        GdipDrawEllipse(g, bpen, bx, by, bd, bd);
+        GdipDeletePen(bpen);
+    }
+    let mut cpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(COL_OK_TEXT, (2.2 * scale).max(1.6), UnitPixel, &mut cpen) == 0 && !cpen.is_null() {
+        GdipSetPenStartCap(cpen, LineCapRound);
+        GdipSetPenEndCap(cpen, LineCapRound);
+        GdipSetPenLineJoin(cpen, LineJoinRound);
+        let pts = [
+            PointF { x: bx + bd * 0.29, y: by + bd * 0.52 },
+            PointF { x: bx + bd * 0.44, y: by + bd * 0.67 },
+            PointF { x: bx + bd * 0.72, y: by + bd * 0.36 },
+        ];
+        GdipDrawLines(g, cpen, pts.as_ptr(), 3);
+        GdipDeletePen(cpen);
+    }
+
+    // Title & subtitle
+    let tx = bx + bd + sx(12.0);
+    let tw = (sx(CLOSE_BOX.0) - sx(6.0) - tx).max(40.0);
+    let (fam_bold, title_font) = create_geist_font(13.5 * scale, true);
+    let (fam_reg, sub_font) = create_geist_font(12.0 * scale, false);
+    let fmt = create_typographic_format();
+    if !fmt.is_null() {
+        let _ = GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+    }
+    if !title_font.is_null() && !fmt.is_null() {
+        let mut br: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(COL_INK_PRIMARY, &mut br) == 0 && !br.is_null() {
+            let wt: Vec<u16> = title.encode_utf16().collect();
+            let trc = RectF::new(tx, cy + sx(14.0), tw, sx(20.0));
+            GdipDrawString(g, wt.as_ptr(), wt.len() as i32, title_font, &trc, fmt, br);
+            GdipDeleteBrush(br);
+        }
+    }
+    if !sub_font.is_null() && !fmt.is_null() {
+        let mut br: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(COL_INK_SECONDARY, &mut br) == 0 && !br.is_null() {
+            let ws: Vec<u16> = subtitle.encode_utf16().collect();
+            let src_rc = RectF::new(tx, cy + sx(34.0), tw, sx(18.0));
+            GdipDrawString(g, ws.as_ptr(), ws.len() as i32, sub_font, &src_rc, fmt, br);
+            GdipDeleteBrush(br);
+        }
+    }
+    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
+    if !sub_font.is_null() { GdipDeleteFont(sub_font); }
+    if !fam_reg.is_null() { GdipDeleteFontFamily(fam_reg); }
+    if !title_font.is_null() { GdipDeleteFont(title_font); }
+    if !fam_bold.is_null() { GdipDeleteFontFamily(fam_bold); }
+
+    // Close button (X)
+    let cl_x = sx(CLOSE_BOX.0);
+    let cl_y = sx(CLOSE_BOX.1);
+    let cl_w = sx(CLOSE_BOX.2);
+    let cl_h = sx(CLOSE_BOX.3);
+    if hover_close {
+        fill_round(g, cl_x, cl_y, cl_w, cl_h, sx(6.0), COL_SURFACE_HOVER);
+    }
+    let ic_col = if hover_close { COL_INK_PRIMARY } else { COL_INK_SECONDARY };
+    let mut xpen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(ic_col, (1.6 * scale).max(1.2), UnitPixel, &mut xpen) == 0 && !xpen.is_null() {
+        GdipSetPenStartCap(xpen, LineCapRound);
+        GdipSetPenEndCap(xpen, LineCapRound);
+        let pad = sx(7.5);
+        GdipDrawLine(g, xpen, cl_x + pad, cl_y + pad, cl_x + cl_w - pad, cl_y + cl_h - pad);
+        GdipDrawLine(g, xpen, cl_x + cl_w - pad, cl_y + pad, cl_x + pad, cl_y + cl_h - pad);
+        GdipDeletePen(xpen);
+    }
+
+    // 5-second countdown progress bar inset along the bottom edge
+    let bar_x = cx + sx(12.0);
+    let bar_w = cw - sx(24.0);
+    let bar_h = sx(3.0);
+    let bar_y = cy + ch - sx(9.0);
+    fill_round(g, bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, COL_WELL_DEEP);
+    let frac = progress.clamp(0.0, 1.0);
+    let fill_w = (bar_w * frac).max(if frac > 0.0 { bar_h } else { 0.0 });
+    if fill_w > 0.0 {
+        fill_round(g, bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, COL_OK_BORDER);
+    }
+}
+
+unsafe fn rerender_toast_buffer(st: &mut ToastState, progress: f32) {
+    st.raw_buf.fill(0);
+    let mut bmp: *mut GpBitmap = ptr::null_mut();
+    if GdipCreateBitmapFromScan0(
+        st.win_w,
+        st.win_h,
+        st.win_w * 4,
+        PixelFormat32bppARGB,
+        st.raw_buf.as_mut_ptr(),
+        &mut bmp,
+    ) != 0
+        || bmp.is_null()
+    {
+        return;
+    }
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+        GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+        GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+        paint_toast_surface(g, &st.title, &st.subtitle, progress, st.hover_close, st.scale);
+        GdipDeleteGraphics(g);
+    }
+    GdipDisposeImage(bmp);
+    premultiply_bgra_into(&st.raw_buf, st.bits);
+}
+
+unsafe fn push_layered(st: &ToastState, anim: ToastAnim) {
+    let pt_dst = POINT {
+        x: st.anchor_x,
+        y: st.anchor_y + anim.slide_px.round() as i32,
+    };
+    let size = SIZE {
+        cx: st.win_w,
+        cy: st.win_h,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER,
+        BlendFlags: 0,
+        SourceConstantAlpha: anim.alpha,
+        AlphaFormat: AC_SRC_ALPHA,
+    };
+    let _ = UpdateLayeredWindow(
+        st.hwnd,
+        0,
+        &pt_dst,
+        &size,
+        st.mem_dc,
+        &pt_src,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+}
+
+unsafe fn tick_toast(hwnd: HWND) {
+    let (done, destroy_hwnd) = TOAST.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else { return (false, 0) };
+        let Some(st) = b.as_mut() else { return (false, 0) };
+        let elapsed = st.started.elapsed().as_millis() as u64;
+        let anim = toast_anim_state(elapsed, st.closing_at_ms);
+        if anim.done {
+            return (true, st.hwnd);
+        }
+        let bar_px = (CARD_W * st.scale * anim.progress).round() as i32;
+        if bar_px != st.last_bar_px || st.hover_close != st.last_hover {
+            st.last_bar_px = bar_px;
+            st.last_hover = st.hover_close;
+            rerender_toast_buffer(st, anim.progress);
+        }
+        push_layered(st, anim);
+        (false, 0)
+    });
+    if done {
+        KillTimer(hwnd, TIMER_TOAST);
+        if destroy_hwnd != 0 {
+            DestroyWindow(destroy_hwnd);
+        }
+    }
+}
+
+fn close_hit(x: f32, y: f32, scale: f32) -> bool {
+    let cx = CLOSE_BOX.0 * scale;
+    let cy = CLOSE_BOX.1 * scale;
+    let cw = CLOSE_BOX.2 * scale;
+    let ch = CLOSE_BOX.3 * scale;
+    x >= cx && x <= cx + cw && y >= cy && y <= cy + ch
+}
+
+pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_ver: &str) {
+    unsafe {
+        let prev = TOAST.with(|cell| {
+            cell.try_borrow().ok().and_then(|b| b.as_ref().map(|s| s.hwnd))
+        });
+        if let Some(old_hwnd) = prev {
+            if old_hwnd != 0 {
+                DestroyWindow(old_hwnd);
+            }
+        }
+
+        let mut work = RECT::default();
+        let got_work = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work as *mut RECT) as *mut c_void,
+            0,
+        ) != 0;
+        let dpi = GetDpiForSystem().max(96);
+        let scale = dpi as f32 / 96.0;
+        let win_w = (WIN_W * scale).round() as i32;
+        let win_h = (WIN_H * scale).round() as i32;
+        let margin = (MARGIN_EDGE * scale).round() as i32;
+        let pad = (SHADOW_PAD * scale).round() as i32;
+        let anchor_x = if got_work {
+            work.right - win_w - margin + pad
+        } else {
+            GetSystemMetrics(SM_CXVIRTUALSCREEN) - win_w - margin
+        };
+        let anchor_y = if got_work {
+            work.bottom - win_h - margin + pad
+        } else {
+            GetSystemMetrics(SM_CYVIRTUALSCREEN) - win_h - margin
+        };
+
+        let cname = wide(TOAST_CLASS);
+        let title_w = wide("Cishot Updated");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            cname.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP,
+            anchor_x,
+            anchor_y,
+            win_w,
+            win_h,
+            owner_hwnd,
+            0,
+            hinst,
+            ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            return;
+        }
+
+        let screen_dc = GetDC(0);
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = win_w;
+        bmi.bmiHeader.biHeight = -win_h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if screen_dc != 0 {
+            ReleaseDC(0, screen_dc);
+        }
+        if bmp == 0 || mem_dc == 0 || bits.is_null() {
+            if bmp != 0 { DeleteObject(bmp); }
+            if mem_dc != 0 { DeleteDC(mem_dc); }
+            DestroyWindow(hwnd);
+            return;
+        }
+        let old_bmp = SelectObject(mem_dc, bmp);
+
+        let mut st = ToastState {
+            hwnd,
+            title: "Update successful".into(),
+            subtitle: format!("Updated from v{} to v{}", from_ver, to_ver),
+            scale,
+            anchor_x,
+            anchor_y,
+            win_w,
+            win_h,
+            started: Instant::now(),
+            closing_at_ms: None,
+            hover_close: false,
+            tracking_leave: false,
+            last_bar_px: -1,
+            last_hover: false,
+            mem_dc,
+            bmp,
+            old_bmp,
+            bits: bits as *mut u8,
+            raw_buf: vec![0u8; (win_w * win_h * 4) as usize],
+        };
+        let anim0 = toast_anim_state(0, None);
+        rerender_toast_buffer(&mut st, anim0.progress);
+        st.last_bar_px = (CARD_W * scale * anim0.progress).round() as i32;
+        push_layered(&st, anim0);
+
+        TOAST.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                *b = Some(st);
+            }
+        });
+
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TIMER_TOAST, FRAME_MS, ptr::null());
+    }
+}
+
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            if wparam == TIMER_TOAST {
+                tick_toast(hwnd);
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) != 1 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let pointer = TOAST.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| st.hover_close))
+                    .unwrap_or(false)
+            });
+            SetCursor(LoadCursorW(0, if pointer { IDC_HAND } else { IDC_ARROW }));
+            1
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as u16 as i16 as f32;
+            let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32;
+            let changed = TOAST.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else { return false };
+                let Some(st) = b.as_mut() else { return false };
+                if !st.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent((&mut tme as *mut TRACKMOUSEEVENT) as *mut c_void) != 0 {
+                        st.tracking_leave = true;
+                    }
+                }
+                let next = close_hit(x, y, st.scale);
+                if next != st.hover_close {
+                    st.hover_close = next;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                tick_toast(hwnd);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let changed = TOAST.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else { return false };
+                let Some(st) = b.as_mut() else { return false };
+                st.tracking_leave = false;
+                if st.hover_close {
+                    st.hover_close = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                tick_toast(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as u16 as i16 as f32;
+            let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32;
+            let should_close = TOAST.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else { return false };
+                let Some(st) = b.as_mut() else { return false };
+                if close_hit(x, y, st.scale) && st.closing_at_ms.is_none() {
+                    st.closing_at_ms = Some(st.started.elapsed().as_millis() as u64);
+                    return true;
+                }
+                false
+            });
+            if should_close {
+                tick_toast(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_TOAST);
+            let taken = TOAST.with(|cell| cell.try_borrow_mut().ok().and_then(|mut b| b.take()));
+            if let Some(st) = taken {
+                if st.mem_dc != 0 {
+                    if st.old_bmp != 0 {
+                        SelectObject(st.mem_dc, st.old_bmp);
+                    }
+                    if st.bmp != 0 {
+                        DeleteObject(st.bmp);
+                    }
+                    DeleteDC(st.mem_dc);
+                }
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Renders the update toast over a neutral backdrop at 1.25x DPI for `--selftest`.
+pub(crate) fn render_toast_preview(path: &str, from_ver: &str, to_ver: &str) -> Result<(), String> {
+    let scale = 1.25f32;
+    let pw = (WIN_W * scale).round() as i32;
+    let ph = (WIN_H * scale).round() as i32;
+    let mut bgra = vec![0u8; (pw * ph * 4) as usize];
+    for p in bgra.as_chunks_mut::<4>().0 {
+        p[0] = 0x16;
+        p[1] = 0x12;
+        p[2] = 0x10;
+        p[3] = 0xFF;
+    }
+    unsafe {
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(pw, ph, pw * 4, PixelFormat32bppARGB, bgra.as_mut_ptr(), &mut bmp) != 0
+            || bmp.is_null()
+        {
+            return Err("GdipCreateBitmapFromScan0 failed for toast preview".into());
+        }
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+            GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            let sub = format!("Updated from v{} to v{}", from_ver, to_ver);
+            paint_toast_surface(g, "Update successful", &sub, 0.72, false, scale);
+            GdipDeleteGraphics(g);
+        }
+        GdipDisposeImage(bmp);
+    }
+    save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_anim_covers_enter_hold_auto_close_and_manual_close() {
+        let start = toast_anim_state(0, None);
+        assert_eq!(start.alpha, 0);
+        assert!((start.progress - 1.0).abs() < 0.001);
+        assert!(!start.done);
+
+        let mid_hold = toast_anim_state(2500, None);
+        assert_eq!(mid_hold.alpha, 255);
+        assert_eq!(mid_hold.slide_px, 0.0);
+        assert!((mid_hold.progress - 0.5).abs() < 0.01);
+        assert!(!mid_hold.done);
+
+        let fading = toast_anim_state(AUTO_CLOSE_MS + EXIT_MS / 2, None);
+        assert!(fading.alpha > 0 && fading.alpha < 255);
+        assert!(fading.slide_px > 0.0);
+        assert!(!fading.done);
+
+        let finished = toast_anim_state(AUTO_CLOSE_MS + EXIT_MS, None);
+        assert_eq!(finished.alpha, 0);
+        assert!(finished.done);
+
+        let manual = toast_anim_state(1000 + EXIT_MS, Some(1000));
+        assert_eq!(manual.alpha, 0);
+        assert!(manual.done);
+    }
+}

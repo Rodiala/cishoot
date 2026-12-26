@@ -13,8 +13,9 @@ use crate::capture::{
 };
 use crate::clipboard::copy_bgra_reliable;
 use crate::config::{
-    SaveFormat, DEFAULT_MARKER_SIZE, DEFAULT_TEXT_SIZE, MAX_MARKER_SIZE, MAX_STROKE_SIZE,
-    MAX_TEXT_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE, MIN_TEXT_SIZE,
+    SaveFormat, DEFAULT_INSTRUCTION_SIZE, DEFAULT_MARKER_SIZE, DEFAULT_TEXT_SIZE,
+    MAX_INSTRUCTION_SIZE, MAX_MARKER_SIZE, MAX_STROKE_SIZE, MAX_TEXT_SIZE, MIN_INSTRUCTION_SIZE,
+    MIN_MARKER_SIZE, MIN_STROKE_SIZE, MIN_TEXT_SIZE,
 };
 use crate::win32::*;
 
@@ -37,12 +38,14 @@ pub struct CaptureOptions {
     pub text_size: u32,
     pub stroke_size: u32,
     pub marker_size: u32,
+    pub instruction_size: u32,
     pub set_count: usize,
     pub on_selection_saved: fn(RECT),
     pub on_color_changed: fn(u32),
     pub on_text_size_changed: fn(u32),
     pub on_stroke_size_changed: fn(u32),
     pub on_marker_size_changed: fn(u32),
+    pub on_instruction_size_changed: fn(u32),
     pub on_add_to_set: fn(SnapshotPayload),
     pub on_overlay_closed: fn(),
 }
@@ -53,6 +56,7 @@ const FRAME_MS: u32 = 16; // ~60 FPS pacing
 const TEXT_SIZE_STEP: i32 = 4;
 const STROKE_SIZE_STEP: i32 = 2;
 const MARKER_SIZE_STEP: i32 = 4;
+const INSTRUCTION_SIZE_STEP: i32 = 4;
 
 const BAR_PAD: i32 = 5;
 const ACT_BTN_SIZE: i32 = 42;
@@ -202,6 +206,7 @@ struct OverlayState {
     text_size: u32,
     stroke_size: u32,
     marker_size: u32,
+    instruction_size: u32,
     text_active: bool,
     text_edit_idx: Option<usize>,
     text_edit_color: u32,
@@ -247,6 +252,7 @@ struct OverlayState {
     on_text_size_changed: fn(u32),
     on_stroke_size_changed: fn(u32),
     on_marker_size_changed: fn(u32),
+    on_instruction_size_changed: fn(u32),
     on_add_to_set: fn(SnapshotPayload),
     on_overlay_closed: fn(),
     on_notify: fn(String, String, u32),
@@ -410,6 +416,9 @@ pub fn start_capture_overlay(
                 text_size: opts.text_size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
                 stroke_size: opts.stroke_size.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE),
                 marker_size: opts.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
+                instruction_size: opts
+                    .instruction_size
+                    .clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE),
                 text_active: false,
                 text_edit_idx: None,
                 text_edit_color: 0,
@@ -455,6 +464,7 @@ pub fn start_capture_overlay(
                 on_text_size_changed: opts.on_text_size_changed,
                 on_stroke_size_changed: opts.on_stroke_size_changed,
                 on_marker_size_changed: opts.on_marker_size_changed,
+                on_instruction_size_changed: opts.on_instruction_size_changed,
                 on_add_to_set: opts.on_add_to_set,
                 on_overlay_closed: opts.on_overlay_closed,
                 on_notify,
@@ -582,8 +592,9 @@ fn annotation_bounds(ann: &Annotation) -> Option<RECT> {
             let (x0, y0, x1, y1) = outward_int_rect(*start, *end);
             Some(inflate_rect(RECT::new(x0, y0, x1, y1), 8))
         }
-        Annotation::Instruction { num, pos, tail, comment, .. } => {
-            let b = instruction_badge_rect(*pos, *num);
+        Annotation::Instruction { num, pos, tail, comment, size, .. } => {
+            let k = (*size / 30.0).max(1.0);
+            let b = instruction_badge_rect(*pos, *num, *size);
             let mut r = inflate_rect(
                 RECT::new(
                     b.0.floor() as i32,
@@ -591,20 +602,22 @@ fn annotation_bounds(ann: &Annotation) -> Option<RECT> {
                     (b.0 + b.2).ceil() as i32,
                     (b.1 + b.3).ceil() as i32,
                 ),
-                12,
+                (16.0 * k).ceil() as i32,
             );
             if let Some(t) = tail {
                 let tr = RECT::new(t.0.floor() as i32, t.1.floor() as i32, t.0.ceil() as i32, t.1.ceil() as i32);
-                r = union_rect(r, inflate_rect(tr, 18));
+                r = union_rect(r, inflate_rect(tr, (24.0 * k).ceil() as i32));
             }
             if !comment.trim().is_empty() {
+                let mx = (360.0 * k).ceil() as i32;
+                let my = (170.0 * k).ceil() as i32;
                 r = union_rect(
                     r,
                     RECT::new(
-                        pos.0.floor() as i32 - 330,
-                        pos.1.floor() as i32 - 140,
-                        pos.0.ceil() as i32 + 330,
-                        pos.1.ceil() as i32 + 140,
+                        pos.0.floor() as i32 - mx,
+                        pos.1.floor() as i32 - my,
+                        pos.0.ceil() as i32 + mx,
+                        pos.1.ceil() as i32 + my,
                     ),
                 );
             }
@@ -948,9 +961,25 @@ fn active_text_size(st: &OverlayState) -> u32 {
     }
 }
 
+fn active_instruction_size(st: &OverlayState) -> u32 {
+    if let Some(idx) = st.instruction_edit_idx {
+        if let Some(Annotation::Instruction { size, .. }) = st.annotations.get(idx) {
+            return (size.round() as u32).clamp(MIN_INSTRUCTION_SIZE, MAX_INSTRUCTION_SIZE);
+        }
+    }
+    st.instruction_size
+}
+
 fn active_size_info(st: &OverlayState) -> Option<(u32, u32, u32, i32)> {
     if st.text_active || st.tool == Tool::Text {
         Some((active_text_size(st), MIN_TEXT_SIZE, MAX_TEXT_SIZE, TEXT_SIZE_STEP))
+    } else if st.instruction_edit_idx.is_some() || st.tool == Tool::Instruction {
+        Some((
+            active_instruction_size(st),
+            MIN_INSTRUCTION_SIZE,
+            MAX_INSTRUCTION_SIZE,
+            INSTRUCTION_SIZE_STEP,
+        ))
     } else if st.tool == Tool::Marker {
         Some((st.marker_size, MIN_MARKER_SIZE, MAX_MARKER_SIZE, MARKER_SIZE_STEP))
     } else if matches!(st.tool, Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect) {
@@ -1272,8 +1301,18 @@ fn instruction_tail_handle_style(
     }
 }
 
-unsafe fn draw_instruction_tail_handle(g: *mut GpGraphics, tip: (f32, f32), style: TailHandleStyle) {
-    let r = style.radius;
+fn instruction_tail_hit_radius(size: f32) -> f32 {
+    (size * 0.42).max(INSTRUCTION_TAIL_HIT_R)
+}
+
+unsafe fn draw_instruction_tail_handle(
+    g: *mut GpGraphics,
+    tip: (f32, f32),
+    size: f32,
+    style: TailHandleStyle,
+) {
+    let k = (size.clamp(24.0, 72.0) / 30.0).sqrt().clamp(1.0, 1.35);
+    let r = style.radius * k;
     let d = r * 2.0;
     let x = tip.0 - r;
     let y = tip.1 - r;
@@ -1298,8 +1337,8 @@ fn hit_test_instruction_badge(annotations: &[Annotation], x: i32, y: i32) -> Opt
     let xf = x as f32;
     let yf = y as f32;
     for (i, ann) in annotations.iter().enumerate().rev() {
-        let Annotation::Instruction { num, pos, .. } = ann else { continue };
-        let b = instruction_badge_rect(*pos, *num);
+        let Annotation::Instruction { num, pos, size, .. } = ann else { continue };
+        let b = instruction_badge_rect(*pos, *num, *size);
         if point_in_box(xf, yf, (b.0 - 4.0, b.1 - 4.0, b.2 + 8.0, b.3 + 8.0)) {
             return Some(i);
         }
@@ -1311,8 +1350,8 @@ fn hit_test_instruction_tail(annotations: &[Annotation], x: i32, y: i32) -> Opti
     let xf = x as f32;
     let yf = y as f32;
     for (i, ann) in annotations.iter().enumerate().rev() {
-        let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
-        if (xf - t.0).hypot(yf - t.1) <= INSTRUCTION_TAIL_HIT_R {
+        let Annotation::Instruction { tail: Some(t), size, .. } = ann else { continue };
+        if (xf - t.0).hypot(yf - t.1) <= instruction_tail_hit_radius(*size) {
             return Some(i);
         }
     }
@@ -1417,10 +1456,10 @@ fn begin_instruction_tail_drag(st: &mut OverlayState, idx: usize, x: i32, y: i32
 }
 
 fn instruction_input_rect(st: &OverlayState, idx: usize) -> Option<RECT> {
-    let Annotation::Instruction { num, pos, .. } = st.annotations.get(idx)? else {
+    let Annotation::Instruction { num, pos, size, .. } = st.annotations.get(idx)? else {
         return None;
     };
-    let badge = instruction_badge_rect(*pos, *num);
+    let badge = instruction_badge_rect(*pos, *num, *size);
     let anchor = RECT::new(
         badge.0.floor() as i32,
         badge.1.floor() as i32,
@@ -1879,6 +1918,27 @@ fn adjust_active_size(st: &mut OverlayState, dir: i32) {
             (st.on_text_size_changed)(next);
             queue_dirty_ui(st);
         }
+    } else if let Some(idx) = st.instruction_edit_idx {
+        if let Some(Annotation::Instruction { size, .. }) = st.annotations.get_mut(idx) {
+            let cur = (size.round() as i32)
+                .clamp(MIN_INSTRUCTION_SIZE as i32, MAX_INSTRUCTION_SIZE as i32);
+            let next = (cur + dir * INSTRUCTION_SIZE_STEP)
+                .clamp(MIN_INSTRUCTION_SIZE as i32, MAX_INSTRUCTION_SIZE as i32) as u32;
+            if next as f32 != *size {
+                *size = next as f32;
+                st.instruction_size = next;
+                (st.on_instruction_size_changed)(next);
+                queue_dirty_ui(st);
+            }
+        }
+    } else if st.tool == Tool::Instruction {
+        let next = (st.instruction_size as i32 + dir * INSTRUCTION_SIZE_STEP)
+            .clamp(MIN_INSTRUCTION_SIZE as i32, MAX_INSTRUCTION_SIZE as i32) as u32;
+        if next != st.instruction_size {
+            st.instruction_size = next;
+            (st.on_instruction_size_changed)(next);
+            queue_dirty_ui(st);
+        }
     } else if st.tool == Tool::Marker {
         let next = (st.marker_size as i32 + dir * MARKER_SIZE_STEP)
             .clamp(MIN_MARKER_SIZE as i32, MAX_MARKER_SIZE as i32) as u32;
@@ -2181,14 +2241,14 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
         }
         let hide_handles = st.text_active;
         for (idx, ann) in st.annotations.iter().enumerate() {
-            let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
+            let Annotation::Instruction { tail: Some(t), size, .. } = ann else { continue };
             let is_dragged =
                 st.drag == DragMode::MovingInstructionTail && st.drag_instruction_idx == Some(idx);
             let is_hovered = st.drag == DragMode::None && st.hover_instruction_tail == Some(idx);
             if let Some(style) =
                 instruction_tail_handle_style(st.tool, hide_handles, is_dragged, is_hovered)
             {
-                draw_instruction_tail_handle(g, *t, style);
+                draw_instruction_tail_handle(g, *t, *size, style);
             }
         }
         if let Some(active) = &st.active_ann {
@@ -2212,9 +2272,9 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                     let frame_rc = RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
                     stroke_round_dashed(g, frame_rc, 1.0, 0xCC_FFFFFF, 1.2, 0.0);
                     stroke_round_dashed(g, frame_rc, 1.0, 0xCC_111115, 1.2, 3.0);
-                } else if let Annotation::Instruction { tail: Some(t), .. } = active {
+                } else if let Annotation::Instruction { tail: Some(t), size, .. } = active {
                     if let Some(style) = instruction_tail_handle_style(st.tool, false, true, false) {
-                        draw_instruction_tail_handle(g, *t, style);
+                        draw_instruction_tail_handle(g, *t, *size, style);
                     }
                 }
             }
@@ -2526,8 +2586,8 @@ unsafe fn draw_annotation_pulse(g: *mut GpGraphics, ann: &Annotation, progress: 
             let h = (y1 - y0) as f32 + expand * 0.8;
             stroke_round(g, RectF::new(x, y, w, h), 2.0, with_alpha(0x00_FFFFFF, fade * 0.7), 1.5);
         }
-        Annotation::Instruction { num, pos, color, .. } => {
-            let b = instruction_badge_rect(*pos, *num);
+        Annotation::Instruction { num, pos, color, size, .. } => {
+            let b = instruction_badge_rect(*pos, *num, *size);
             let x = b.0 - expand * 0.5;
             let y = b.1 - expand * 0.5;
             let w = b.2 + expand;
@@ -3311,11 +3371,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 changed = true;
                             }
                         }
-                        VK_OEM_PLUS | VK_ADD if ctrl && st.text_active => {
+                        VK_OEM_PLUS | VK_ADD if ctrl && is_editing_inline(st) => {
                             adjust_active_size(st, 1);
                             changed = true;
                         }
-                        VK_OEM_MINUS | VK_SUBTRACT if ctrl && st.text_active => {
+                        VK_OEM_MINUS | VK_SUBTRACT if ctrl && is_editing_inline(st) => {
                             adjust_active_size(st, -1);
                             changed = true;
                         }
@@ -3627,6 +3687,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 tail: None,
                                 color: c,
                                 comment: String::new(),
+                                size: st.instruction_size as f32,
                             });
                             return (true, None);
                         }
@@ -4196,6 +4257,7 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                         tail: Some((346.0, 276.0)),
                         color: 0xFFFF_3B30,
                         comment: "Hidden key".into(),
+                        size: DEFAULT_INSTRUCTION_SIZE as f32,
                     },
                     Annotation::Arrow {
                         start: (454.0, 250.0),
@@ -4225,6 +4287,7 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 text_size: DEFAULT_TEXT_SIZE,
                 stroke_size: 4,
                 marker_size: DEFAULT_MARKER_SIZE,
+                instruction_size: DEFAULT_INSTRUCTION_SIZE,
                 text_active: false,
                 text_edit_idx: None,
                 text_edit_color: 0,
@@ -4270,6 +4333,7 @@ pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
                 on_text_size_changed: noop_u32,
                 on_stroke_size_changed: noop_u32,
                 on_marker_size_changed: noop_u32,
+                on_instruction_size_changed: noop_u32,
                 on_add_to_set: noop_add,
                 on_overlay_closed: noop_closed,
                 on_notify: noop_notify,
@@ -4356,45 +4420,51 @@ pub(crate) fn render_instruction_handle_preview(path: &str) -> Result<(), String
     let anns = vec![
         Annotation::Instruction {
             num: 1,
-            pos: (80.0, 56.0),
-            tail: Some((146.0, 114.0)),
+            pos: (90.0, 58.0),
+            tail: Some((162.0, 120.0)),
             color: 0xFFFF_3B30,
-            comment: "Idle handle".into(),
+            comment: "Size 28".into(),
+            size: 28.0,
         },
         Annotation::Instruction {
             num: 2,
-            pos: (330.0, 56.0),
-            tail: Some((396.0, 114.0)),
+            pos: (330.0, 58.0),
+            tail: Some((404.0, 120.0)),
             color: 0xFF00_7AFF,
-            comment: "Hover handle".into(),
+            comment: "Default 40".into(),
+            size: 40.0,
         },
         Annotation::Instruction {
             num: 3,
-            pos: (580.0, 56.0),
-            tail: Some((646.0, 114.0)),
+            pos: (590.0, 62.0),
+            tail: Some((670.0, 126.0)),
             color: 0xFF34_C759,
-            comment: "Drag handle".into(),
+            comment: "Large 52".into(),
+            size: 52.0,
         },
         Annotation::Instruction {
             num: 4,
-            pos: (80.0, 206.0),
-            tail: Some((146.0, 264.0)),
+            pos: (118.0, 212.0),
+            tail: Some((192.0, 274.0)),
             color: 0xFFFF_CC00,
-            comment: "Idle (dark)".into(),
+            comment: "Idle".into(),
+            size: 40.0,
         },
         Annotation::Instruction {
             num: 5,
-            pos: (330.0, 206.0),
-            tail: Some((396.0, 264.0)),
+            pos: (360.0, 212.0),
+            tail: Some((434.0, 274.0)),
             color: 0xFFAF_52DE,
-            comment: "Hover (dark)".into(),
+            comment: "Hover".into(),
+            size: 40.0,
         },
         Annotation::Instruction {
             num: 6,
-            pos: (580.0, 206.0),
-            tail: Some((646.0, 264.0)),
+            pos: (596.0, 212.0),
+            tail: Some((670.0, 274.0)),
             color: 0xFFFF_3B30,
-            comment: "Exported (no ring)".into(),
+            comment: "Exported".into(),
+            size: 40.0,
         },
     ];
     let src_copy = bgra.clone();
@@ -4427,13 +4497,13 @@ pub(crate) fn render_instruction_handle_preview(path: &str) -> Result<(), String
                 if idx == 5 {
                     continue;
                 }
-                let Annotation::Instruction { tail: Some(t), .. } = ann else { continue };
+                let Annotation::Instruction { tail: Some(t), size, .. } = ann else { continue };
                 let is_hovered = idx == 1 || idx == 4;
                 let is_dragged = idx == 2;
                 if let Some(style) =
                     instruction_tail_handle_style(Tool::Instruction, false, is_dragged, is_hovered)
                 {
-                    draw_instruction_tail_handle(g, *t, style);
+                    draw_instruction_tail_handle(g, *t, *size, style);
                 }
             }
             GdipDeleteGraphics(g);
@@ -4609,6 +4679,7 @@ mod tests {
                 tail: None,
                 color: 0xFFFF_3B30,
                 comment: String::new(),
+                size: 40.0,
             },
             Annotation::Instruction {
                 num: 2,
@@ -4616,6 +4687,7 @@ mod tests {
                 tail: Some((300.0, 250.0)),
                 color: 0xFF00_7AFF,
                 comment: "Click here".into(),
+                size: 40.0,
             },
         ];
 
@@ -4623,6 +4695,7 @@ mod tests {
         assert_eq!(hit_test_instruction_tail(&anns, 310, 250), Some(1));
         assert_eq!(hit_test_instruction_tail(&anns, 320, 250), None);
         assert_eq!(hit_test_instruction_tail(&anns, 100, 100), None);
+        assert!(instruction_tail_hit_radius(60.0) > instruction_tail_hit_radius(40.0));
 
         assert!(move_instruction_tail(&mut anns, 1, 360.0, 290.0, (400, 300)));
         match &anns[1] {
@@ -4674,6 +4747,7 @@ mod tests {
             tail: None,
             color: 0xFFFF_3B30,
             comment: String::new(),
+            size: 40.0,
         };
         let dragged = Annotation::Instruction {
             num: 1,
@@ -4681,6 +4755,7 @@ mod tests {
             tail: Some((150.0, 130.0)),
             color: 0xFFFF_3B30,
             comment: String::new(),
+            size: 40.0,
         };
         assert!(!is_drawn_annotation_valid(&click_only));
         assert!(is_drawn_annotation_valid(&dragged));

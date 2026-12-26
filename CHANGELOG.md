@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.5
+- Make Instruction callouts larger by default (40px), higher contrast, and resizable
+- Adjust Instruction size via toolbar -/+ stepper, mouse wheel, or Ctrl +/-
+- Show animated update success toast (Updated from vX to vY) with close button and 5s auto-dismiss
+
 ## v0.2.4
 - Show Instruction arrow-tip grab handles right after drawing (overlay-only)
 - Skip creating an Instruction when clicking once without dragging an arrow

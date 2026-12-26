@@ -99,6 +99,28 @@ pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_OVERLAPPED: u32 = 0x0000_0000;
 pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+pub const ULW_ALPHA: u32 = 0x0000_0002;
+pub const AC_SRC_OVER: u8 = 0x00;
+pub const AC_SRC_ALPHA: u8 = 0x01;
+pub const SPI_GETWORKAREA: u32 = 0x0030;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SIZE {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BLENDFUNCTION {
+    pub BlendOp: u8,
+    pub BlendFlags: u8,
+    pub SourceConstantAlpha: u8,
+    pub AlphaFormat: u8,
+}
 
 pub const BS_PUSHBUTTON: u32 = 0x0000;
 pub const BS_DEFPUSHBUTTON: u32 = 0x0001;
@@ -784,6 +806,23 @@ extern "system" {
     pub fn UnhookWindowsHookEx(hhk: isize) -> BOOL;
     pub fn CallNextHookEx(hhk: isize, nCode: i32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
+    pub fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut c_void,
+        fWinIni: u32,
+    ) -> BOOL;
+    pub fn UpdateLayeredWindow(
+        hwnd: HWND,
+        hdcDst: HDC,
+        pptDst: *const POINT,
+        psize: *const SIZE,
+        hdcSrc: HDC,
+        pptSrc: *const POINT,
+        crKey: COLORREF,
+        pblend: *const BLENDFUNCTION,
+        dwFlags: u32,
+    ) -> BOOL;
 }
 
 pub const WH_KEYBOARD_LL: i32 = 13;

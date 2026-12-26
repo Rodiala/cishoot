@@ -43,10 +43,10 @@
 - **Annotation toolbar:**
   - **Pen, Line, Arrow, Rectangle, Marker** with color palette, **Undo**, and per-tool size control (`- N +`, mouse wheel, or `Ctrl +/-`).
   - **Blur:** Irreversible outer-ring mosaic or solid fill to redact sensitive details before copy or save.
-  - **Instruction:** Drag out an arrow to place a numbered callout (`1`–`26`+) with an optional comment bubble. An overlay-only circular handle appears immediately at the arrow tip for repositioning and is never exported. Clicking once without dragging skips creating an instruction.
+  - **Instruction:** Drag out an arrow to place a numbered callout (`1`–`99`) with a high-contrast comment bubble. Defaults to a larger `40px` size and scales with `- N +`, mouse wheel, or `Ctrl +/-` (`24–72px`, including live resize while editing). An overlay-only circular handle appears immediately at the arrow tip and is never exported. Clicking once without dragging skips creating an instruction.
   - **Text:** Background-free Geist text with contrast outline. Press `Enter` to commit, drag to move, or double-click existing text to edit in place.
 - **Multi-screenshot sets (Shot set):** Click **Add to set** (`+`) to collect shots `A`–`Z` in a floating Obsidian Dark strip. Copy or save as **Files** (`CF_HDROP` album for Telegram, Discord, or WhatsApp) or join into **One image** (`Auto`, `Vertical`, or `Horizontal`, DPI-normalized). Optionally auto-close the set after copy or save.
-- **In-app GitHub updates:** Check for updates directly in **Preferences**, view concise **What's new** notes without leaving the dialog, monitor download progress, and install silently with automatic relaunch.
+- **In-app GitHub updates:** Check for updates directly in **Preferences**, view concise **What's new** notes without leaving the dialog, monitor download progress, and install silently with automatic relaunch and a 5-second update confirmation toast.
 - **Reliable clipboard & direct save:** Encodes `CF_DIB` and `PNG` before opening the clipboard, retries on contention, and verifies `GetClipboardSequenceNumber()`. `Ctrl+S` writes immediately in lossless `PNG`, `BMP`, or max-quality `JPEG`.
 - **Global hotkey & optional admin mode:** Configurable shortcut via low-level keyboard hook + `RegisterHotKey`. Keep **Prioritize screenshot** off for standard privileges, or enable it to capture Task Manager and elevated windows.
 - **Zero external dependencies:** Pure Win32 and GDI+ bindings compiled with `opt-level = "z"`, LTO, and stripped symbols.
@@ -66,7 +66,7 @@
 
 ## Install
 
-Download `Cishot-Setup-0.2.4.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
+Download `Cishot-Setup-0.2.5.exe` from [Releases](https://github.com/Rodiala/cishoot/releases/latest) and run the installer.
 
 ## Build from Source
 
