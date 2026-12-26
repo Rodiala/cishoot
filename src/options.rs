@@ -1,41 +1,54 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 
+use crate::capture::{
+    create_geist_font, create_typographic_format, fill_round, lerp_color, stroke_round,
+};
 use crate::config::{default_save_dir, format_hotkey, next_screenshot_name, Config, SaveFormat};
 use crate::win32::*;
 
 const OPTIONS_CLASS: &str = "Cishoot.Options";
 const TIMER_ANIM: usize = 2;
 
-const CLIENT_W: i32 = 680;
-const CLIENT_H: i32 = 500;
+const CLIENT_W: i32 = 540;
+const CLIENT_H: i32 = 618;
+const SUPERSAMPLE: f32 = 2.0;
 
-// PowerToys Settings Light Theme (Windows 11 Fluent / Mica)
-const COL_BG: u32 = 0xFF_F3F3F3; // Mica light gray
-const COL_CARD: u32 = 0xFF_FFFFFF; // Elevated white card
-const COL_CARD_BORDER: u32 = 0xFF_E5E5E5; // Crisp 1px border
-const COL_DIVIDER: u32 = 0xFF_EFEFEF;
-const COL_CONTROL: u32 = 0xFF_F9F9F9; // Subtle inset well
-const COL_CONTROL_HOVER: u32 = 0xFF_EAEAEA; // Hover tint
-const COL_NAV_ACTIVE: u32 = 0xFF_E9E9E9; // Active sidebar item
-const COL_TEXT: u32 = 0xFF_1A1A1A; // Primary ink
-const COL_TEXT_MUTED: u32 = 0xFF_5C5C5C; // Secondary ink
-const COL_TEXT_DIM: u32 = 0xFF_8A8A8A;
-const COL_PRIMARY: u32 = 0xFF_0067C0; // Windows 11 / PowerToys Accent Blue
-const COL_PRIMARY_HOVER: u32 = 0xFF_005FB8;
-const COL_ACCENT: u32 = 0xFF_0067C0;
-const COL_SUCCESS_BG: u32 = 0xFF_DFF6DD;
-const COL_SUCCESS_TEXT: u32 = 0xFF_0F7B0F;
-const COL_TOGGLE_OFF: u32 = 0xFF_8A8A8A;
+// Cishoot Obsidian Dark palette
+const COL_BG: u32 = 0xFF_0B0B0F;
+const COL_SURFACE_1: u32 = 0xFF_1E1E26;
+const COL_SURFACE_2: u32 = 0xFF_272731;
+const COL_SURFACE_KEYCAP: u32 = 0xFF_31313E;
+const COL_SURFACE_HOVER: u32 = 0xFF_353544;
+const COL_HAIRLINE: u32 = 0xFF_383847;
+const COL_HAIRLINE_ROW: u32 = 0xFF_2B2B38;
+const COL_HAIRLINE_STRONG: u32 = 0xFF_4A4A5B;
+const COL_HAIRLINE_KEYCAP: u32 = 0xFF_5B5B6E;
+const COL_INK_PRIMARY: u32 = 0xFF_F5F5F7;
+const COL_INK_SECONDARY: u32 = 0xFF_B6B6C2;
+const COL_INK_MUTED: u32 = 0xFF_9494A3;
+const COL_ACCENT: u32 = 0xFF_3B82F6;
+const COL_ACCENT_HOVER: u32 = 0xFF_2563EB;
+const COL_RECORD_BG: u32 = 0xFF_142038;
+const COL_RECORD_TEXT: u32 = 0xFF_93C5FD;
+const COL_PRIMARY_BTN: u32 = 0xFF_F4F4F6;
+const COL_PRIMARY_BTN_HOVER: u32 = 0xFF_FFFFFF;
+const COL_PRIMARY_BTN_INK: u32 = 0xFF_111114;
+const COL_TOGGLE_OFF: u32 = 0xFF_454554;
+const COL_TOGGLE_OFF_HOVER: u32 = 0xFF_555568;
 const COL_KNOB: u32 = 0xFF_FFFFFF;
+const COL_KEYCAP_LIP: u32 = 0xFF_0A0A0D;
+const COL_WELL_DEEP: u32 = 0xFF_14141A;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HitId {
     ToggleNotify,
     ToggleKeepSel,
     ToggleCursor,
     ToggleAutostart,
+    TogglePrioritize,
+    InfoPrioritize,
     ToggleHotkey,
     HotkeyBox,
     BrowseDir,
@@ -64,35 +77,139 @@ impl RectFBox {
     }
 }
 
-// Logical layout grid (680x500 PowerToys 2-pane: 180px sidebar + 500px content)
-const CARD_X: f32 = 204.0;
-const CARD_W: f32 = 452.0;
+// Strict 4px logical grid (single window, shared x=40..500 inner rail, x=24..516 outer rail)
+const MARGIN_X: f32 = 24.0;
+const CARD_X: f32 = MARGIN_X;
+const CARD_W: f32 = (CLIENT_W as f32) - MARGIN_X * 2.0; // 492
+const INNER_L: f32 = CARD_X + 16.0; // 40
+const INNER_R: f32 = CARD_X + CARD_W - 16.0; // 500
+const INNER_W: f32 = INNER_R - INNER_L; // 460
 
-const GENERAL_Y: f32 = 74.0;
-const ROW_H: f32 = 34.0;
-const GENERAL_H: f32 = ROW_H * 4.0;
-const TOGGLE_X: f32 = 600.0;
+const HEADER_DIV_Y: f32 = 68.0;
+
+const BEHAVIOR_LABEL_Y: f32 = 82.0;
+const GENERAL_Y: f32 = 102.0;
+const ROW_H: f32 = 38.0;
+const GENERAL_ROWS: usize = 5;
+const GENERAL_H: f32 = ROW_H * (GENERAL_ROWS as f32); // 190
 const TOGGLE_W: f32 = 38.0;
 const TOGGLE_H: f32 = 20.0;
+const TOGGLE_X: f32 = INNER_R - TOGGLE_W; // 462
+const INFO_ICON_D: f32 = 16.0;
+const INFO_ICON_FALLBACK: RectFBox = RectFBox::new(178.0, 261.0, 24.0, 24.0);
 
-const HOTKEY_Y: f32 = 232.0;
+const HOTKEY_LABEL_Y: f32 = 308.0;
+const HOTKEY_Y: f32 = 328.0;
 const HOTKEY_H: f32 = 54.0;
-const HK_BOX: RectFBox = RectFBox::new(460.0, 242.0, 178.0, 34.0);
+const HK_BOX: RectFBox = RectFBox::new(328.0, 338.0, 172.0, 34.0);
 
-const SAVEDIR_Y: f32 = 308.0;
-const SAVEDIR_H: f32 = 76.0;
-const PATH_BOX: RectFBox = RectFBox::new(220.0, 318.0, 260.0, 30.0);
-const BTN_RESET_DIR: RectFBox = RectFBox::new(488.0, 318.0, 60.0, 30.0);
-const BTN_BROWSE: RectFBox = RectFBox::new(556.0, 318.0, 84.0, 30.0);
+const OUTPUT_LABEL_Y: f32 = 398.0;
+const OUTPUT_Y: f32 = 418.0;
+const OUTPUT_ROW1_H: f32 = 68.0;
+const OUTPUT_ROW2_H: f32 = 50.0;
+const OUTPUT_H: f32 = OUTPUT_ROW1_H + OUTPUT_ROW2_H; // 118
+const PATH_BOX: RectFBox = RectFBox::new(INNER_L, 432.0, 308.0, 32.0);
+const BTN_RESET_DIR: RectFBox = RectFBox::new(356.0, 432.0, 60.0, 32.0);
+const BTN_BROWSE: RectFBox = RectFBox::new(424.0, 432.0, 76.0, 32.0);
 
-const FORMAT_Y: f32 = 404.0;
-const FORMAT_H: f32 = 42.0;
-const FMT_PNG_BOX: RectFBox = RectFBox::new(462.0, 411.0, 56.0, 28.0);
-const FMT_JPG_BOX: RectFBox = RectFBox::new(522.0, 411.0, 56.0, 28.0);
-const FMT_BMP_BOX: RectFBox = RectFBox::new(582.0, 411.0, 56.0, 28.0);
+const FMT_TRACK: RectFBox = RectFBox::new(316.0, 495.0, 184.0, 32.0);
+const FMT_PNG_BOX: RectFBox = RectFBox::new(319.0, 498.0, 58.0, 26.0);
+const FMT_JPG_BOX: RectFBox = RectFBox::new(379.0, 498.0, 58.0, 26.0);
+const FMT_BMP_BOX: RectFBox = RectFBox::new(439.0, 498.0, 58.0, 26.0);
 
-const BTN_CANCEL: RectFBox = RectFBox::new(466.0, 458.0, 90.0, 30.0);
-const BTN_SAVE: RectFBox = RectFBox::new(566.0, 458.0, 90.0, 30.0);
+const FOOTER_DIV_Y: f32 = 552.0;
+const BTN_CANCEL: RectFBox = RectFBox::new(324.0, 564.0, 82.0, 34.0);
+const BTN_SAVE: RectFBox = RectFBox::new(416.0, 564.0, 100.0, 34.0);
+
+struct OptFonts {
+    reg_fam: *mut GpFontFamily,
+    bold_fam: *mut GpFontFamily,
+    title: *mut GpFont,
+    section: *mut GpFont,
+    body: *mut GpFont,
+    body_bold: *mut GpFont,
+    meta: *mut GpFont,
+    key: *mut GpFont,
+    key_sm: *mut GpFont,
+    fmt_near: *mut GpStringFormat,
+    fmt_center: *mut GpStringFormat,
+}
+
+impl OptFonts {
+    unsafe fn create(render_scale: f32) -> Self {
+        let px = |sz: f32| (sz * render_scale).round().max(10.0);
+        let (bold_fam, title) = create_geist_font(px(18.5), true);
+        let (reg_fam, body) = create_geist_font(px(13.5), false);
+        let mk = |fam: *mut GpFontFamily, sz: f32, bold: bool| -> *mut GpFont {
+            let mut f: *mut GpFont = ptr::null_mut();
+            if !fam.is_null() {
+                let style = if bold { FontStyleBold } else { FontStyleRegular };
+                if GdipCreateFont(fam, px(sz), style, UnitPixel, &mut f) != 0 {
+                    f = ptr::null_mut();
+                }
+            }
+            f
+        };
+        let section = mk(bold_fam, 12.5, true);
+        let body_bold = mk(bold_fam, 13.0, true);
+        let meta = mk(reg_fam, 12.0, false);
+        let key = mk(bold_fam, 13.0, true);
+        let key_sm = mk(bold_fam, 11.0, true);
+
+        let fmt_near = create_typographic_format();
+        if !fmt_near.is_null() {
+            GdipSetStringFormatAlign(fmt_near, StringAlignmentNear);
+            GdipSetStringFormatLineAlign(fmt_near, StringAlignmentCenter);
+        }
+        let fmt_center = create_typographic_format();
+        if !fmt_center.is_null() {
+            GdipSetStringFormatAlign(fmt_center, StringAlignmentCenter);
+            GdipSetStringFormatLineAlign(fmt_center, StringAlignmentCenter);
+        }
+
+        Self {
+            reg_fam,
+            bold_fam,
+            title,
+            section,
+            body,
+            body_bold,
+            meta,
+            key,
+            key_sm,
+            fmt_near,
+            fmt_center,
+        }
+    }
+
+    unsafe fn destroy(&mut self) {
+        for f in [
+            self.title,
+            self.section,
+            self.body,
+            self.body_bold,
+            self.meta,
+            self.key,
+            self.key_sm,
+        ] {
+            if !f.is_null() {
+                GdipDeleteFont(f);
+            }
+        }
+        if !self.fmt_near.is_null() {
+            GdipDeleteStringFormat(self.fmt_near);
+        }
+        if !self.fmt_center.is_null() {
+            GdipDeleteStringFormat(self.fmt_center);
+        }
+        if !self.reg_fam.is_null() {
+            GdipDeleteFontFamily(self.reg_fam);
+        }
+        if !self.bold_fam.is_null() {
+            GdipDeleteFontFamily(self.bold_fam);
+        }
+    }
+}
 
 struct OptionsState {
     hwnd: HWND,
@@ -102,32 +219,53 @@ struct OptionsState {
     w: i32,
     h: i32,
     scale: f32,
+    ss_w: i32,
+    ss_h: i32,
+    ss_buf: Vec<u8>,
+    fonts: OptFonts,
 
     cfg: Config,
     autostart: bool,
 
-    // Smooth toggle slide positions (0.0 = off, 1.0 = on)
-    toggle_anim: [f32; 5],
+    toggle_anim: [f32; 6],
     animating: bool,
 
     hover: Option<HitId>,
+    info_rect: RectFBox,
+    info_pinned: bool,
     recording_hotkey: bool,
 
     on_apply: fn(Config, bool),
+    on_recording_changed: fn(bool),
     on_close: fn(),
 }
 
 thread_local! {
     static OPT_STATE: RefCell<Option<OptionsState>> = const { RefCell::new(None) };
     static OPT_HWND: RefCell<HWND> = const { RefCell::new(0) };
+    static RECORDING_HOTKEY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn toggle_targets(st: &OptionsState) -> [f32; 5] {
+pub fn is_recording_hotkey() -> bool {
+    RECORDING_HOTKEY.with(|f| f.get())
+}
+
+fn set_recording(st: &mut OptionsState, recording: bool) -> Option<fn(bool)> {
+    if st.recording_hotkey == recording {
+        return None;
+    }
+    st.recording_hotkey = recording;
+    RECORDING_HOTKEY.with(|f| f.set(recording));
+    Some(st.on_recording_changed)
+}
+
+fn toggle_targets(st: &OptionsState) -> [f32; 6] {
     [
         if st.cfg.show_notifications { 1.0 } else { 0.0 },
         if st.cfg.keep_selection { 1.0 } else { 0.0 },
         if st.cfg.capture_cursor { 1.0 } else { 0.0 },
         if st.autostart { 1.0 } else { 0.0 },
+        if st.cfg.prioritize_screenshot { 1.0 } else { 0.0 },
         if st.cfg.hotkey_enabled { 1.0 } else { 0.0 },
     ]
 }
@@ -143,14 +281,14 @@ fn row_hit_rect(row: usize) -> RectFBox {
 }
 
 fn hotkey_toggle_rect() -> RectFBox {
-    RectFBox::new(CARD_X + 16.0, HOTKEY_Y + (HOTKEY_H - TOGGLE_H) * 0.5, TOGGLE_W, TOGGLE_H)
+    RectFBox::new(INNER_L, HOTKEY_Y + (HOTKEY_H - TOGGLE_H) * 0.5, TOGGLE_W, TOGGLE_H)
 }
 
 fn hotkey_toggle_hit() -> RectFBox {
-    RectFBox::new(CARD_X + 6.0, HOTKEY_Y + 6.0, 240.0, HOTKEY_H - 12.0)
+    RectFBox::new(CARD_X + 6.0, HOTKEY_Y + 6.0, 224.0, HOTKEY_H - 12.0)
 }
 
-fn hit_test(st: &OptionsState, px: f32, py: f32) -> Option<HitId> {
+fn hit_test(hotkey_enabled: bool, info_rect: RectFBox, px: f32, py: f32) -> Option<HitId> {
     if BTN_SAVE.contains(px, py) {
         return Some(HitId::BtnSave);
     }
@@ -162,6 +300,9 @@ fn hit_test(st: &OptionsState, px: f32, py: f32) -> Option<HitId> {
     }
     if BTN_RESET_DIR.contains(px, py) {
         return Some(HitId::ResetDir);
+    }
+    if info_rect.contains(px, py) {
+        return Some(HitId::InfoPrioritize);
     }
     if row_hit_rect(0).contains(px, py) {
         return Some(HitId::ToggleNotify);
@@ -175,10 +316,13 @@ fn hit_test(st: &OptionsState, px: f32, py: f32) -> Option<HitId> {
     if row_hit_rect(3).contains(px, py) {
         return Some(HitId::ToggleAutostart);
     }
+    if row_hit_rect(4).contains(px, py) {
+        return Some(HitId::TogglePrioritize);
+    }
     if hotkey_toggle_hit().contains(px, py) {
         return Some(HitId::ToggleHotkey);
     }
-    if st.cfg.hotkey_enabled && HK_BOX.contains(px, py) {
+    if hotkey_enabled && HK_BOX.contains(px, py) {
         return Some(HitId::HotkeyBox);
     }
     if FMT_PNG_BOX.contains(px, py) {
@@ -193,6 +337,20 @@ fn hit_test(st: &OptionsState, px: f32, py: f32) -> Option<HitId> {
     None
 }
 
+fn hotkey_keys(mods: u32, vk: u32) -> Vec<String> {
+    let raw = format_hotkey(mods, vk);
+    let parts: Vec<String> = raw
+        .split(" + ")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        vec!["None".to_string()]
+    } else {
+        parts
+    }
+}
+
 fn ellipsize_path(path: &str, max_chars: usize) -> String {
     if path.is_empty() {
         return "Pictures (default)".into();
@@ -201,15 +359,11 @@ fn ellipsize_path(path: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars {
         return path.to_string();
     }
-    let head = 14.min(max_chars / 3);
+    let head = 12.min(max_chars / 3);
     let tail = max_chars.saturating_sub(head + 3);
     let start: String = chars[..head].iter().collect();
     let end: String = chars[chars.len() - tail..].iter().collect();
     format!("{}...{}", start, end)
-}
-
-unsafe fn pick_folder(owner: HWND) -> Option<String> {
-    pick_folder_modern(owner, "Choose folder to save screenshots")
 }
 
 pub fn register_options_class(hinst: HINSTANCE) {
@@ -239,6 +393,7 @@ pub fn show_options_dialog(
     current_cfg: Config,
     autostart: bool,
     on_apply: fn(Config, bool),
+    on_recording_changed: fn(bool),
     on_close: fn(),
 ) {
     unsafe {
@@ -268,7 +423,7 @@ pub fn show_options_dialog(
         let y = ((sh - win_h) / 2).max(0);
 
         let cname = wide(OPTIONS_CLASS);
-        let title = wide("Cishoot Options");
+        let title = wide("Cishoot Preferences");
         let hwnd = CreateWindowExW(
             ex_style,
             cname.as_ptr(),
@@ -297,7 +452,8 @@ pub fn show_options_dialog(
             SendMessageW(hwnd, 0x0080, 1, ico_lg); // WM_SETICON ICON_BIG
         }
 
-        let dark: i32 = 0; // Light titlebar to match PowerToys Light Theme
+        // Dark native Win11 titlebar to match Obsidian Dark surface
+        let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -333,6 +489,10 @@ pub fn show_options_dialog(
         let bb_old = SelectObject(bb_dc, bb_bmp);
         ReleaseDC(hwnd, wdc);
 
+        let ss_w = (phys_w as f32 * SUPERSAMPLE).round() as i32;
+        let ss_h = (phys_h as f32 * SUPERSAMPLE).round() as i32;
+        let ss_buf = vec![0u8; (ss_w * ss_h * 4) as usize];
+        let fonts = OptFonts::create(scale * SUPERSAMPLE);
         let mut cfg_init = current_cfg;
         cfg_init.jpeg_quality = 100;
 
@@ -341,6 +501,7 @@ pub fn show_options_dialog(
             if cfg_init.keep_selection { 1.0 } else { 0.0 },
             if cfg_init.capture_cursor { 1.0 } else { 0.0 },
             if autostart { 1.0 } else { 0.0 },
+            if cfg_init.prioritize_screenshot { 1.0 } else { 0.0 },
             if cfg_init.hotkey_enabled { 1.0 } else { 0.0 },
         ];
 
@@ -354,16 +515,24 @@ pub fn show_options_dialog(
                 w: phys_w,
                 h: phys_h,
                 scale,
+                ss_w,
+                ss_h,
+                ss_buf,
+                fonts,
                 cfg: cfg_init,
                 autostart,
                 toggle_anim: init_toggles,
                 animating: false,
                 hover: None,
+                info_rect: INFO_ICON_FALLBACK,
+                info_pinned: false,
                 recording_hotkey: false,
                 on_apply,
+                on_recording_changed,
                 on_close,
             });
         });
+        RECORDING_HOTKEY.with(|f| f.set(false));
 
         let _ = timeBeginPeriod(1);
         SetTimer(hwnd, TIMER_ANIM, 16, ptr::null());
@@ -375,41 +544,6 @@ pub fn show_options_dialog(
     }
 }
 
-unsafe fn make_round_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
-    let mut path: *mut GpPath = ptr::null_mut();
-    if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
-        return ptr::null_mut();
-    }
-    let d = (r * 2.0).min(w).min(h);
-    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
-    path
-}
-
-unsafe fn fill_round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
-    let path = make_round_path(x, y, w, h, r);
-    if path.is_null() { return; }
-    let mut brush: *mut GpBrush = ptr::null_mut();
-    if GdipCreateSolidFill(color, &mut brush) == 0 && !brush.is_null() {
-        GdipFillPath(g, brush, path);
-        GdipDeleteBrush(brush);
-    }
-    GdipDeletePath(path);
-}
-
-unsafe fn stroke_round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, width: f32) {
-    let path = make_round_path(x, y, w, h, r);
-    if path.is_null() { return; }
-    let mut pen: *mut GpPen = ptr::null_mut();
-    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipDrawPath(g, pen, path);
-        GdipDeletePen(pen);
-    }
-    GdipDeletePath(path);
-}
 
 unsafe fn fill_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, color: u32) {
     let mut brush: *mut GpBrush = ptr::null_mut();
@@ -427,110 +561,159 @@ unsafe fn fill_circle(g: *mut GpGraphics, x: f32, y: f32, d: f32, color: u32) {
     }
 }
 
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
-}
-
-fn lerp_color(c0: u32, c1: u32, t: f32) -> u32 {
-    let a = lerp_u8((c0 >> 24) as u8, (c1 >> 24) as u8, t);
-    let r = lerp_u8((c0 >> 16) as u8, (c1 >> 16) as u8, t);
-    let g = lerp_u8((c0 >> 8) as u8, (c1 >> 8) as u8, t);
-    let b = lerp_u8(c0 as u8, c1 as u8, t);
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-unsafe fn draw_text(
-    g: *mut GpGraphics,
-    text: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    size: f32,
-    bold: bool,
-    color: u32,
-    h_align: i32,
-    v_align: i32,
-) {
-    let fam_name = wide("Segoe UI");
-    let mut fam: *mut GpFontFamily = ptr::null_mut();
-    if GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null(), &mut fam) != 0 || fam.is_null() {
-        return;
-    }
-    let style = if bold { FontStyleBold } else { FontStyleRegular };
-    let mut font: *mut GpFont = ptr::null_mut();
-    if GdipCreateFont(fam, size, style, UnitPixel, &mut font) == 0 && !font.is_null() {
-        let mut fmt: *mut GpStringFormat = ptr::null_mut();
-        if GdipCreateStringFormat(0, 0, &mut fmt) == 0 && !fmt.is_null() {
-            GdipSetStringFormatAlign(fmt, h_align);
-            GdipSetStringFormatLineAlign(fmt, v_align);
-            let mut brush: *mut GpBrush = ptr::null_mut();
-            if GdipCreateSolidFill(color, &mut brush) == 0 && !brush.is_null() {
-                let wtxt: Vec<u16> = text.encode_utf16().collect();
-                let rc = RectF { x, y, width: w, height: h };
-                GdipDrawString(g, wtxt.as_ptr(), wtxt.len() as i32, font, &rc, fmt, brush);
-                GdipDeleteBrush(brush);
-            }
-            GdipDeleteStringFormat(fmt);
-        }
-        GdipDeleteFont(font);
-    }
-    GdipDeleteFontFamily(fam);
-}
-
-unsafe fn draw_toggle(g: *mut GpGraphics, box_r: RectFBox, pos: f32, hovered: bool) {
-    let off_col = if hovered { 0xFF_475569 } else { COL_TOGGLE_OFF };
-    let on_col = if hovered { COL_PRIMARY_HOVER } else { COL_PRIMARY };
-    let track_col = lerp_color(off_col, on_col, pos.clamp(0.0, 1.0));
-    fill_round_rect(g, box_r.x, box_r.y, box_r.w, box_r.h, box_r.h * 0.5, track_col);
-    let kd = box_r.h - 4.0;
-    let kx = box_r.x + 2.0 + (box_r.w - kd - 4.0) * pos.clamp(0.0, 1.0);
-    fill_circle(g, kx, box_r.y + 2.0, kd, COL_KNOB);
-}
-
-/// Draws the Cishoot vector logo scaled to square `(x, y, s)`.
-pub unsafe fn draw_app_logo(g: *mut GpGraphics, x: f32, y: f32, s: f32) {
-    let rad = (s * 0.24).max(2.5);
-    // Deep slate badge with electric blue hairline rim
-    fill_round_rect(g, x, y, s, s, rad, 0xFF_0F172A);
-    let rim_w = (s * 0.05).max(1.0);
-    stroke_round_rect(g, x + rim_w * 0.5, y + rim_w * 0.5, s - rim_w, s - rim_w, rad, COL_PRIMARY, rim_w);
-
-    let cx = x + s * 0.5;
-    let cy = y + s * 0.5;
-
-    // Subtle aperture ring
-    let ring_d = s * 0.42;
-    let mut ring_pen: *mut GpPen = ptr::null_mut();
-    if GdipCreatePen1(0xCC_2563EB, (s * 0.055).max(1.0), UnitPixel, &mut ring_pen) == 0 && !ring_pen.is_null() {
-        GdipDrawEllipse(g, ring_pen, cx - ring_d * 0.5, cy - ring_d * 0.5, ring_d, ring_d);
-        GdipDeletePen(ring_pen);
-    }
-
-    // Crisp viewfinder brackets
+unsafe fn draw_panel(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, stroke_w: f32) {
+    fill_round(g, x, y, w, h, r, COL_SURFACE_1);
+    stroke_round(g, RectF::new(x, y, w, h), r, COL_HAIRLINE, stroke_w);
     let mut pen: *mut GpPen = ptr::null_mut();
-    let sw = (s * 0.072).max(1.2);
-    if GdipCreatePen1(0xFF_FFFFFF, sw, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        let r = s * 0.27;
-        let k = s * 0.13;
-        GdipDrawLine(g, pen, cx - r, cy - r, cx - r + k, cy - r);
-        GdipDrawLine(g, pen, cx - r, cy - r, cx - r, cy - r + k);
-        GdipDrawLine(g, pen, cx + r, cy - r, cx + r - k, cy - r);
-        GdipDrawLine(g, pen, cx + r, cy - r, cx + r, cy - r + k);
-        GdipDrawLine(g, pen, cx - r, cy + r, cx - r + k, cy + r);
-        GdipDrawLine(g, pen, cx - r, cy + r, cx - r, cy + r - k);
-        GdipDrawLine(g, pen, cx + r, cy + r, cx + r - k, cy + r);
-        GdipDrawLine(g, pen, cx + r, cy + r, cx + r, cy + r - k);
+    if GdipCreatePen1(0x12_FFFFFF, stroke_w, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawLine(g, pen, x + r, y + stroke_w, x + w - r, y + stroke_w);
         GdipDeletePen(pen);
     }
+}
 
-    // Luminous cyan focal lens dot + tiny specular highlight
-    let dot_d = (s * 0.17).max(2.5);
-    fill_circle(g, cx - dot_d * 0.5, cy - dot_d * 0.5, dot_d, COL_ACCENT);
-    let spec_d = (dot_d * 0.34).max(1.0);
-    fill_circle(g, cx - dot_d * 0.22, cy - dot_d * 0.22, spec_d, 0xCC_FFFFFF);
+unsafe fn draw_text_cached(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    text: &str,
+    rc: RectF,
+    color: u32,
+) {
+    if font.is_null() || fmt.is_null() || text.is_empty() {
+        return;
+    }
+    let mut brush: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut brush) == 0 && !brush.is_null() {
+        let wtxt: Vec<u16> = text.encode_utf16().collect();
+        GdipDrawString(g, wtxt.as_ptr(), wtxt.len() as i32, font, &rc, fmt, brush);
+        GdipDeleteBrush(brush);
+    }
+}
+
+unsafe fn measure_w(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    text: &str,
+) -> f32 {
+    if font.is_null() || fmt.is_null() || text.is_empty() {
+        return 0.0;
+    }
+    let wl: Vec<u16> = text.encode_utf16().collect();
+    let layout = RectF { x: 0.0, y: 0.0, width: 1200.0, height: 100.0 };
+    let mut bbox = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    let mut fitted = 0i32;
+    let mut lines = 0i32;
+    if GdipMeasureString(g, wl.as_ptr(), wl.len() as i32, font, &layout, fmt, &mut bbox, &mut fitted, &mut lines) == 0 {
+        bbox.width.ceil()
+    } else {
+        (text.chars().count() as f32) * 8.0
+    }
+}
+
+unsafe fn fit_path_text(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    path: &str,
+    max_w: f32,
+) -> String {
+    if path.is_empty() {
+        return "Pictures (default)".into();
+    }
+    if measure_w(g, font, fmt, path) <= max_w {
+        return path.to_string();
+    }
+    let mut max_chars = path.chars().count().min(60);
+    while max_chars > 12 {
+        let candidate = ellipsize_path(path, max_chars);
+        if measure_w(g, font, fmt, &candidate) <= max_w {
+            return candidate;
+        }
+        max_chars -= 2;
+    }
+    ellipsize_path(path, 12)
+}
+
+
+unsafe fn draw_toggle(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, pos: f32, hovered: bool) {
+    let off_col = if hovered { COL_TOGGLE_OFF_HOVER } else { COL_TOGGLE_OFF };
+    let on_col = if hovered { COL_ACCENT_HOVER } else { COL_ACCENT };
+    let track_col = lerp_color(off_col, on_col, pos.clamp(0.0, 1.0));
+    fill_round(g, x, y, w, h, h * 0.5, track_col);
+    let pad = (h * 0.10).round().max(2.0);
+    let kd = h - pad * 2.0;
+    let kx = (x + pad + (w - kd - pad * 2.0) * pos.clamp(0.0, 1.0)).round();
+    fill_circle(g, kx, y + pad, kd, COL_KNOB);
+}
+
+unsafe fn draw_folder_icon(g: *mut GpGraphics, x: f32, y: f32, s: f32, color: u32) {
+    let mut pen: *mut GpPen = ptr::null_mut();
+    let sw = (s * 0.09).max(1.2);
+    if GdipCreatePen1(color, sw, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        let l = x + s * 0.08;
+        let r = x + s * 0.92;
+        let t = y + s * 0.22;
+        let tab_r = x + s * 0.44;
+        let body_t = y + s * 0.36;
+        let b = y + s * 0.84;
+        GdipDrawLine(g, pen, l, t, tab_r, t);
+        GdipDrawLine(g, pen, tab_r, t, x + s * 0.54, body_t);
+        GdipDrawLine(g, pen, x + s * 0.54, body_t, r, body_t);
+        GdipDrawLine(g, pen, r, body_t, r, b);
+        GdipDrawLine(g, pen, r, b, l, b);
+        GdipDrawLine(g, pen, l, b, l, t);
+        GdipDeletePen(pen);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeycapStyle {
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    radius: f32,
+    stroke_w: f32,
+    enabled: bool,
+}
+
+unsafe fn draw_keycap(g: *mut GpGraphics, rc: RectF, label: &str, style: KeycapStyle) {
+    let bg = if style.enabled { COL_SURFACE_KEYCAP } else { 0xFF_22222C };
+    let border = if style.enabled { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE };
+    let fg = if style.enabled { COL_INK_PRIMARY } else { COL_INK_MUTED };
+    if style.enabled {
+        fill_round(g, rc.x, rc.y + style.stroke_w, rc.width, rc.height, style.radius, COL_KEYCAP_LIP);
+    }
+    fill_round(g, rc.x, rc.y, rc.width, rc.height, style.radius, bg);
+    stroke_round(g, rc, style.radius, border, style.stroke_w);
+    if style.enabled {
+        let mut pen: *mut GpPen = ptr::null_mut();
+        if GdipCreatePen1(0x16_FFFFFF, style.stroke_w, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipDrawLine(g, pen, rc.x + style.radius, rc.y + style.stroke_w, rc.x + rc.width - style.radius, rc.y + style.stroke_w);
+            GdipDeletePen(pen);
+        }
+    }
+    draw_text_cached(g, style.font, style.fmt, label, rc, fg);
+}
+
+/// Draws the Cishoot vector logo (Monolith — Vermilion / Cream / Obsidian) scaled to square `(x, y, s)`.
+pub unsafe fn draw_app_logo(g: *mut GpGraphics, x: f32, y: f32, s: f32) {
+    let rad = (s * (52.0 / 224.0)).max(2.0);
+    fill_round(g, x, y, s, s, rad, 0xFF_D9462B);
+
+    let off = s * (40.0 / 224.0);
+    let mid = s * (124.0 / 224.0);
+    let arm = s * (60.0 / 224.0);
+    let span = s * (144.0 / 224.0);
+    let l_rad = (s * (8.0 / 224.0)).max(0.8);
+    // Cream L-step built from two overlapping rounded bars for a crisp 90-degree inner corner
+    fill_round(g, x + mid, y + off, arm, span, l_rad, 0xFF_F5F2EA);
+    fill_round(g, x + off, y + mid, span, arm, l_rad, 0xFF_F5F2EA);
+
+    let sq_rad = (s * (10.0 / 224.0)).max(1.0);
+    fill_round(g, x + off, y + off, arm, arm, sq_rad, 0xFF_141418);
 }
 
 /// Renders the anti-aliased Cishoot vector logo into an HICON of `size x size`.
@@ -581,183 +764,558 @@ pub unsafe fn create_app_icon(size: i32) -> HICON {
     icon
 }
 
-unsafe fn paint_options(st: &OptionsState, hdc: HDC) {
+unsafe fn draw_info_badge(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    circle: (f32, f32, f32),
+    stroke_w: f32,
+    active: bool,
+) {
+    let (x, y, d) = circle;
+    let bg = if active { COL_RECORD_BG } else { COL_SURFACE_KEYCAP };
+    let border = if active { COL_ACCENT } else { COL_HAIRLINE_KEYCAP };
+    let fg = if active { COL_RECORD_TEXT } else { COL_INK_SECONDARY };
+    fill_circle(g, x, y, d, bg);
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(border, stroke_w, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawEllipse(g, pen, x, y, d, d);
+        GdipDeletePen(pen);
+    }
+    draw_text_cached(g, font, fmt, "!", RectF::new(x, y, d, d), fg);
+}
+
+unsafe fn draw_info_tooltip(
+    g: *mut GpGraphics,
+    fonts: &OptFonts,
+    icon_top_y: f32,
+    rs: f32,
+    line_w: f32,
+) {
+    let title = "Prioritize screenshot";
+    let lines = [
+        "ON: Runs Cishoot as administrator so the shortcut works",
+        "over Task Manager, admin apps, and open Preferences.",
+        "OFF: Removes administrator access (elevated startup is",
+        "removed now; restart Cishoot to drop the current session).",
+    ];
+    let pad_x = (13.0 * rs).round();
+    let pad_y = (10.0 * rs).round();
+    let title_h = (19.0 * rs).round();
+    let line_h = (17.0 * rs).round();
+    let max_lw = lines
+        .iter()
+        .map(|l| measure_w(g, fonts.meta, fonts.fmt_near, l))
+        .fold(measure_w(g, fonts.body_bold, fonts.fmt_near, title), f32::max);
+    let tw = (max_lw + pad_x * 2.0).ceil();
+    let th = pad_y * 2.0 + title_h + (4.0 * rs).round() + (lines.len() as f32) * line_h;
+    let margin = (MARGIN_X * rs).round();
+    let full_w = (CLIENT_W as f32 * rs).round();
+    let tx = ((CARD_X + 8.0) * rs).clamp(margin, (full_w - margin - tw).max(margin)).round();
+    let ty = (icon_top_y - th - (8.0 * rs).round()).max((8.0 * rs).round()).round();
+    let rad = (8.0 * rs).max(2.0);
+
+    fill_round(g, tx - line_w * 1.5, ty + line_w * 3.5, tw + line_w * 3.0, th, rad + line_w, 0x3A_000000);
+    fill_round(g, tx - line_w * 0.5, ty + line_w * 1.5, tw + line_w, th, rad, 0x55_000000);
+    fill_round(g, tx, ty, tw, th, rad, COL_SURFACE_2);
+    stroke_round(g, RectF::new(tx, ty, tw, th), rad, COL_HAIRLINE_KEYCAP, line_w);
+    let mut sheen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0x16_FFFFFF, line_w, UnitPixel, &mut sheen) == 0 && !sheen.is_null() {
+        GdipDrawLine(g, sheen, tx + rad, ty + line_w, tx + tw - rad, ty + line_w);
+        GdipDeletePen(sheen);
+    }
+
+    draw_text_cached(
+        g,
+        fonts.body_bold,
+        fonts.fmt_near,
+        title,
+        RectF::new(tx + pad_x, ty + pad_y, tw - pad_x * 2.0, title_h),
+        COL_INK_PRIMARY,
+    );
+    let mut ly = ty + pad_y + title_h + (4.0 * rs).round();
+    for line in lines {
+        draw_text_cached(
+            g,
+            fonts.meta,
+            fonts.fmt_near,
+            line,
+            RectF::new(tx + pad_x, ly, tw - pad_x * 2.0, line_h),
+            COL_INK_SECONDARY,
+        );
+        ly += line_h;
+    }
+}
+
+struct OptionsView<'a> {
+    cfg: &'a Config,
+    toggle_anim: &'a [f32; 6],
+    hover: Option<HitId>,
+    info_pinned: bool,
+    recording_hotkey: bool,
+    scale: f32,
+}
+
+unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: OptionsView<'_>) -> RectFBox {
+    let line_w = SUPERSAMPLE;
+    let rs = view.scale * SUPERSAMPLE;
+    let sx = |v: f32| (v * view.scale).round() * SUPERSAMPLE;
+    let sr = |v: f32| (v * rs).max(2.0);
+    let box_rc = |b: RectFBox| RectF::new(sx(b.x), sx(b.y), sx(b.w), sx(b.h));
+    let full_w = sx(CLIENT_W as f32);
+    let full_h = sx(CLIENT_H as f32);
+
+    GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+    GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+
+    fill_rect(g, 0.0, 0.0, full_w, full_h, COL_BG);
+
+    draw_app_logo(g, sx(MARGIN_X), sx(22.0), sx(32.0));
+    draw_text_cached(
+        g,
+        fonts.title,
+        fonts.fmt_near,
+        "Cishoot",
+        RectF::new(sx(68.0), sx(19.0), sx(240.0), sx(23.0)),
+        COL_INK_PRIMARY,
+    );
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        "Preferences",
+        RectF::new(sx(68.0), sx(40.0), sx(240.0), sx(16.0)),
+        COL_INK_MUTED,
+    );
+    let ver = "v0.2.0";
+    let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, ver) + 2.0;
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        ver,
+        RectF::new(sx(CARD_X + CARD_W) - ver_w, sx(28.0), ver_w, sx(20.0)),
+        COL_INK_MUTED,
+    );
+
+    fill_rect(g, sx(CARD_X), sx(HEADER_DIV_Y), sx(CARD_W), line_w, COL_HAIRLINE);
+
+    draw_text_cached(
+        g,
+        fonts.section,
+        fonts.fmt_near,
+        "Behavior",
+        RectF::new(sx(CARD_X + 2.0), sx(BEHAVIOR_LABEL_Y), sx(200.0), sx(16.0)),
+        COL_INK_SECONDARY,
+    );
+    draw_panel(g, sx(CARD_X), sx(GENERAL_Y), sx(CARD_W), sx(GENERAL_H), sr(10.0), line_w);
+
+    let general_rows: [(&str, HitId); GENERAL_ROWS] = [
+        ("Show notifications after copy or save", HitId::ToggleNotify),
+        ("Remember last capture area", HitId::ToggleKeepSel),
+        ("Include mouse cursor", HitId::ToggleCursor),
+        ("Launch on Windows startup", HitId::ToggleAutostart),
+        ("Prioritize screenshot", HitId::TogglePrioritize),
+    ];
+    let mut info_rect_log = INFO_ICON_FALLBACK;
+    let mut info_top_px = 0.0f32;
+    let info_active = view.info_pinned || view.hover == Some(HitId::InfoPrioritize);
+    for (i, (label, id)) in general_rows.iter().enumerate() {
+        let hovered = view.hover == Some(*id);
+        let ry = GENERAL_Y + (i as f32) * ROW_H;
+        if hovered {
+            let hr = row_hit_rect(i);
+            fill_round(g, sx(hr.x), sx(hr.y), sx(hr.w), sx(hr.h), sr(6.0), COL_SURFACE_HOVER);
+        }
+        draw_text_cached(
+            g,
+            fonts.body,
+            fonts.fmt_near,
+            label,
+            RectF::new(sx(INNER_L), sx(ry), sx(340.0), sx(ROW_H)),
+            COL_INK_PRIMARY,
+        );
+        if *id == HitId::TogglePrioritize {
+            let lw_px = measure_w(g, fonts.body, fonts.fmt_near, label);
+            let ix_px = sx(INNER_L) + lw_px + (8.0 * rs).round();
+            let id_px = (INFO_ICON_D * rs).round();
+            let iy_px = sx(ry) + ((sx(ROW_H) - id_px) * 0.5).round();
+            draw_info_badge(g, fonts.key_sm, fonts.fmt_center, (ix_px, iy_px, id_px), line_w, info_active);
+            let ix_log = ix_px / rs;
+            let iy_log = iy_px / rs;
+            info_rect_log = RectFBox::new(ix_log - 4.0, iy_log - 4.0, INFO_ICON_D + 8.0, INFO_ICON_D + 8.0);
+            info_top_px = iy_px;
+        }
+        let tr = row_toggle_rect(i);
+        draw_toggle(g, sx(tr.x), sx(tr.y), sx(tr.w), sx(tr.h), view.toggle_anim[i], hovered);
+        if i + 1 < GENERAL_ROWS {
+            fill_rect(g, sx(INNER_L), sx(ry + ROW_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+        }
+    }
+
+    draw_text_cached(
+        g,
+        fonts.section,
+        fonts.fmt_near,
+        "Capture shortcut",
+        RectF::new(sx(CARD_X + 2.0), sx(HOTKEY_LABEL_Y), sx(220.0), sx(16.0)),
+        COL_INK_SECONDARY,
+    );
+    draw_panel(g, sx(CARD_X), sx(HOTKEY_Y), sx(CARD_W), sx(HOTKEY_H), sr(10.0), line_w);
+
+    let hk_tog_hover = view.hover == Some(HitId::ToggleHotkey);
+    let hk_tr = hotkey_toggle_rect();
+    draw_toggle(g, sx(hk_tr.x), sx(hk_tr.y), sx(hk_tr.w), sx(hk_tr.h), view.toggle_anim[5], hk_tog_hover);
+    draw_text_cached(
+        g,
+        fonts.body,
+        fonts.fmt_near,
+        "Global shortcut",
+        RectF::new(sx(INNER_L + TOGGLE_W + 12.0), sx(HOTKEY_Y), sx(200.0), sx(HOTKEY_H)),
+        if view.cfg.hotkey_enabled { COL_INK_PRIMARY } else { COL_INK_MUTED },
+    );
+
+    let hk_box_hover = view.hover == Some(HitId::HotkeyBox);
+    let hk_bg = if !view.cfg.hotkey_enabled {
+        COL_WELL_DEEP
+    } else if view.recording_hotkey {
+        COL_RECORD_BG
+    } else if hk_box_hover {
+        COL_SURFACE_HOVER
+    } else {
+        COL_SURFACE_2
+    };
+    let hk_border = if !view.cfg.hotkey_enabled {
+        COL_HAIRLINE
+    } else if view.recording_hotkey {
+        COL_ACCENT
+    } else if hk_box_hover {
+        COL_HAIRLINE_KEYCAP
+    } else {
+        COL_HAIRLINE_STRONG
+    };
+    let hk_rc = box_rc(HK_BOX);
+    fill_round(g, hk_rc.x, hk_rc.y, hk_rc.width, hk_rc.height, sr(7.0), hk_bg);
+    stroke_round(g, hk_rc, sr(7.0), hk_border, if view.recording_hotkey { 1.5 * line_w } else { line_w });
+
+    if view.recording_hotkey {
+        draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Press any key...", hk_rc, COL_RECORD_TEXT);
+    } else {
+        let keys = hotkey_keys(view.cfg.hotkey_mods, view.cfg.hotkey_vk);
+        let kh = sx(24.0);
+        let kpad_x = sx(9.0);
+        let kmin_w = sx(32.0);
+        let kgap = sx(5.0);
+        let widths: Vec<f32> = keys
+            .iter()
+            .map(|k| (measure_w(g, fonts.key, fonts.fmt_center, k) + kpad_x * 2.0).max(kmin_w))
+            .collect();
+        let total_w: f32 = widths.iter().sum::<f32>() + kgap * (keys.len().saturating_sub(1) as f32);
+        let mut kx = (hk_rc.x + (hk_rc.width - total_w) * 0.5).round();
+        let ky = (hk_rc.y + (hk_rc.height - kh) * 0.5).round();
+        let kstyle = KeycapStyle {
+            font: fonts.key,
+            fmt: fonts.fmt_center,
+            radius: sr(5.0),
+            stroke_w: line_w,
+            enabled: view.cfg.hotkey_enabled,
+        };
+        for (k, kw) in keys.iter().zip(widths.iter()) {
+            draw_keycap(g, RectF::new(kx, ky, *kw, kh), k, kstyle);
+            kx += *kw + kgap;
+        }
+    }
+
+    draw_text_cached(
+        g,
+        fonts.section,
+        fonts.fmt_near,
+        "Output",
+        RectF::new(sx(CARD_X + 2.0), sx(OUTPUT_LABEL_Y), sx(200.0), sx(16.0)),
+        COL_INK_SECONDARY,
+    );
+    draw_panel(g, sx(CARD_X), sx(OUTPUT_Y), sx(CARD_W), sx(OUTPUT_H), sr(10.0), line_w);
+
+    let path_rc = box_rc(PATH_BOX);
+    fill_round(g, path_rc.x, path_rc.y, path_rc.width, path_rc.height, sr(7.0), COL_SURFACE_2);
+    stroke_round(g, path_rc, sr(7.0), COL_HAIRLINE_STRONG, line_w);
+    draw_folder_icon(g, sx(PATH_BOX.x + 10.0), sx(PATH_BOX.y + 9.0), sx(14.0), COL_INK_SECONDARY);
+    let path_text_x = sx(PATH_BOX.x + 30.0);
+    let path_text_w = sx(PATH_BOX.w - 40.0);
+    let shown_dir = fit_path_text(g, fonts.body, fonts.fmt_near, &view.cfg.save_dir, path_text_w);
+    draw_text_cached(
+        g,
+        fonts.body,
+        fonts.fmt_near,
+        &shown_dir,
+        RectF::new(path_text_x, path_rc.y, path_text_w, path_rc.height),
+        COL_INK_PRIMARY,
+    );
+
+    let rs_hover = view.hover == Some(HitId::ResetDir);
+    let rs_rc = box_rc(BTN_RESET_DIR);
+    fill_round(g, rs_rc.x, rs_rc.y, rs_rc.width, rs_rc.height, sr(7.0), if rs_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
+    stroke_round(g, rs_rc, sr(7.0), if rs_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
+    draw_text_cached(g, fonts.body, fonts.fmt_center, "Reset", rs_rc, COL_INK_SECONDARY);
+
+    let br_hover = view.hover == Some(HitId::BrowseDir);
+    let br_rc = box_rc(BTN_BROWSE);
+    fill_round(g, br_rc.x, br_rc.y, br_rc.width, br_rc.height, sr(7.0), if br_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
+    stroke_round(g, br_rc, sr(7.0), if br_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
+    draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Browse", br_rc, COL_INK_PRIMARY);
+
+    let next_name = next_screenshot_name(&view.cfg.save_dir, view.cfg.save_format.ext());
+    let prefix = "Next file: ";
+    let prefix_w = measure_w(g, fonts.meta, fonts.fmt_near, prefix);
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        prefix,
+        RectF::new(sx(INNER_L + 2.0), sx(468.0), prefix_w + 4.0, sx(16.0)),
+        COL_INK_MUTED,
+    );
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        &next_name,
+        RectF::new(sx(INNER_L + 2.0) + prefix_w, sx(468.0), sx(INNER_W) - prefix_w, sx(16.0)),
+        COL_INK_SECONDARY,
+    );
+
+    fill_rect(g, sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(INNER_W), line_w, COL_HAIRLINE_ROW);
+
+    let fmt_label = "Save format";
+    let fmt_lw = measure_w(g, fonts.body, fonts.fmt_near, fmt_label);
+    draw_text_cached(
+        g,
+        fonts.body,
+        fonts.fmt_near,
+        fmt_label,
+        RectF::new(sx(INNER_L), sx(OUTPUT_Y + OUTPUT_ROW1_H), fmt_lw + 4.0, sx(OUTPUT_ROW2_H)),
+        COL_INK_PRIMARY,
+    );
+    draw_text_cached(
+        g,
+        fonts.meta,
+        fonts.fmt_near,
+        "· max quality",
+        RectF::new(sx(INNER_L) + fmt_lw + sx(6.0), sx(OUTPUT_Y + OUTPUT_ROW1_H), sx(120.0), sx(OUTPUT_ROW2_H)),
+        COL_INK_MUTED,
+    );
+
+    let track_rc = box_rc(FMT_TRACK);
+    fill_round(g, track_rc.x, track_rc.y, track_rc.width, track_rc.height, sr(7.0), COL_WELL_DEEP);
+    stroke_round(g, track_rc, sr(7.0), COL_HAIRLINE, line_w);
+
+    let segs: [(RectFBox, &str, SaveFormat, HitId); 3] = [
+        (FMT_PNG_BOX, "PNG", SaveFormat::Png, HitId::FmtPng),
+        (FMT_JPG_BOX, "JPEG", SaveFormat::Jpeg, HitId::FmtJpg),
+        (FMT_BMP_BOX, "BMP", SaveFormat::Bmp, HitId::FmtBmp),
+    ];
+    for (box_r, label, fmt_kind, hid) in segs {
+        let active = view.cfg.save_format == fmt_kind;
+        let hov = view.hover == Some(hid);
+        let seg_rc = box_rc(box_r);
+        if active {
+            fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), COL_SURFACE_KEYCAP);
+            stroke_round(g, seg_rc, sr(5.0), COL_HAIRLINE_KEYCAP, line_w);
+        } else if hov {
+            fill_round(g, seg_rc.x, seg_rc.y, seg_rc.width, seg_rc.height, sr(5.0), 0xFF_22222C);
+        }
+        draw_text_cached(
+            g,
+            if active { fonts.body_bold } else { fonts.body },
+            fonts.fmt_center,
+            label,
+            seg_rc,
+            if active { COL_INK_PRIMARY } else { COL_INK_SECONDARY },
+        );
+    }
+
+    fill_rect(g, sx(CARD_X), sx(FOOTER_DIV_Y), sx(CARD_W), line_w, COL_HAIRLINE);
+
+    let hy = sx(571.0);
+    let kh = sx(20.0);
+    let esc_w = sx(32.0);
+    let hint_style = KeycapStyle {
+        font: fonts.key_sm,
+        fmt: fonts.fmt_center,
+        radius: sr(4.0),
+        stroke_w: line_w,
+        enabled: true,
+    };
+    draw_keycap(g, RectF::new(sx(CARD_X), hy, esc_w, kh), "Esc", hint_style);
+    let cancel_hint_x = sx(CARD_X) + esc_w + sx(6.0);
+    draw_text_cached(g, fonts.meta, fonts.fmt_near, "cancel", RectF::new(cancel_hint_x, hy, sx(48.0), kh), COL_INK_MUTED);
+    let ent_x = sx(CARD_X) + sx(92.0);
+    let ent_w = sx(42.0);
+    draw_keycap(g, RectF::new(ent_x, hy, ent_w, kh), "Enter", hint_style);
+    draw_text_cached(g, fonts.meta, fonts.fmt_near, "save", RectF::new(ent_x + ent_w + sx(6.0), hy, sx(44.0), kh), COL_INK_MUTED);
+
+    let cancel_hover = view.hover == Some(HitId::BtnCancel);
+    let cancel_rc = box_rc(BTN_CANCEL);
+    fill_round(g, cancel_rc.x, cancel_rc.y, cancel_rc.width, cancel_rc.height, sr(7.0), if cancel_hover { COL_SURFACE_HOVER } else { COL_SURFACE_2 });
+    stroke_round(g, cancel_rc, sr(7.0), if cancel_hover { COL_HAIRLINE_KEYCAP } else { COL_HAIRLINE_STRONG }, line_w);
+    draw_text_cached(g, fonts.body, fonts.fmt_center, "Cancel", cancel_rc, COL_INK_PRIMARY);
+
+    let save_hover = view.hover == Some(HitId::BtnSave);
+    let save_rc = box_rc(BTN_SAVE);
+    fill_round(g, save_rc.x, save_rc.y, save_rc.width, save_rc.height, sr(7.0), if save_hover { COL_PRIMARY_BTN_HOVER } else { COL_PRIMARY_BTN });
+    draw_text_cached(g, fonts.body_bold, fonts.fmt_center, "Save", save_rc, COL_PRIMARY_BTN_INK);
+
+    if info_active {
+        draw_info_tooltip(g, fonts, info_top_px, rs, line_w);
+    }
+
+    info_rect_log
+}
+
+unsafe fn paint_options_into(st: &mut OptionsState, dst_g: *mut GpGraphics) {
+    let mut ss_bmp: *mut GpBitmap = ptr::null_mut();
+    if GdipCreateBitmapFromScan0(
+        st.ss_w,
+        st.ss_h,
+        st.ss_w * 4,
+        PixelFormat32bppARGB,
+        st.ss_buf.as_mut_ptr(),
+        &mut ss_bmp,
+    ) != 0
+        || ss_bmp.is_null()
+    {
+        return;
+    }
+    let mut ss_g: *mut GpGraphics = ptr::null_mut();
+    if GdipGetImageGraphicsContext(ss_bmp, &mut ss_g) == 0 && !ss_g.is_null() {
+        st.info_rect = paint_options_surface(
+            ss_g,
+            &st.fonts,
+            OptionsView {
+                cfg: &st.cfg,
+                toggle_anim: &st.toggle_anim,
+                hover: st.hover,
+                info_pinned: st.info_pinned,
+                recording_hotkey: st.recording_hotkey,
+                scale: st.scale,
+            },
+        );
+        GdipDeleteGraphics(ss_g);
+    }
+    GdipSetInterpolationMode(dst_g, InterpolationModeHighQualityBicubic);
+    GdipSetPixelOffsetMode(dst_g, PixelOffsetModeHighQuality);
+    GdipDrawImageRectRectI(
+        dst_g,
+        ss_bmp,
+        0,
+        0,
+        st.w,
+        st.h,
+        0,
+        0,
+        st.ss_w,
+        st.ss_h,
+        UnitPixel,
+        ptr::null(),
+        ptr::null(),
+        ptr::null_mut(),
+    );
+    GdipDisposeImage(ss_bmp);
+}
+
+unsafe fn paint_options(st: &mut OptionsState, hdc: HDC) {
     let mut g: *mut GpGraphics = ptr::null_mut();
     if GdipCreateFromHDC(st.bb_dc, &mut g) != 0 || g.is_null() {
         return;
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
-    if (st.scale - 1.0).abs() > 0.01 {
-        GdipScaleWorldTransform(g, st.scale, st.scale, MATRIX_ORDER_PREPEND);
-    }
-
-    // Background
-    fill_rect(g, 0.0, 0.0, CLIENT_W as f32, CLIENT_H as f32, COL_BG);
-
-    // Left PowerToys-style sidebar rail (180px wide)
-    let nav_w = 180.0;
-    fill_rect(g, 0.0, 0.0, nav_w, CLIENT_H as f32, COL_BG);
-    fill_rect(g, nav_w - 1.0, 0.0, 1.0, CLIENT_H as f32, COL_CARD_BORDER);
-
-    // Sidebar brand header
-    draw_app_logo(g, 18.0, 18.0, 30.0);
-    draw_text(g, "Cishoot", 56.0, 17.0, 116.0, 18.0, 14.5, true, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-    draw_text(g, "Settings", 56.0, 34.0, 116.0, 14.0, 11.0, false, COL_TEXT_MUTED, StringAlignmentNear, StringAlignmentCenter);
-
-    // Sidebar nav items (visual PowerToys-style navigation)
-    let nav_items = ["General", "Shortcuts", "Save Location"];
-    for (i, label) in nav_items.iter().enumerate() {
-        let ny = 72.0 + (i as f32) * 38.0;
-        if i == 0 {
-            fill_round_rect(g, 10.0, ny, nav_w - 20.0, 32.0, 5.0, COL_NAV_ACTIVE);
-            fill_round_rect(g, 10.0, ny + 8.0, 3.0, 16.0, 1.5, COL_PRIMARY);
-        }
-        draw_text(g, label, 24.0, ny, nav_w - 36.0, 32.0, 13.0, i == 0, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-    }
-
-    // Content header
-    draw_text(g, "Home", 204.0, 18.0, 240.0, 28.0, 21.0, true, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-    fill_round_rect(g, 558.0, 21.0, 98.0, 22.0, 11.0, COL_SUCCESS_BG);
-    draw_text(g, "MAX QUALITY", 558.0, 21.0, 98.0, 22.0, 10.0, true, COL_SUCCESS_TEXT, StringAlignmentCenter, StringAlignmentCenter);
-
-    // --- Section 1: GENERAL ---
-    draw_text(g, "GENERAL", CARD_X + 2.0, GENERAL_Y - 19.0, 200.0, 14.0, 10.5, true, COL_TEXT_MUTED, StringAlignmentNear, StringAlignmentCenter);
-    fill_round_rect(g, CARD_X, GENERAL_Y, CARD_W, GENERAL_H, 10.0, COL_CARD);
-    stroke_round_rect(g, CARD_X, GENERAL_Y, CARD_W, GENERAL_H, 10.0, COL_CARD_BORDER, 1.0);
-
-    let general_rows: [(&str, HitId); 4] = [
-        ("Show notifications about copying and saving", HitId::ToggleNotify),
-        ("Keep the selected area position", HitId::ToggleKeepSel),
-        ("Capture mouse cursor in screenshots", HitId::ToggleCursor),
-        ("Start Cishoot with Windows", HitId::ToggleAutostart),
-    ];
-    for (i, (label, id)) in general_rows.iter().enumerate() {
-        let hovered = st.hover == Some(*id);
-        let ry = GENERAL_Y + (i as f32) * ROW_H;
-        if hovered {
-            let hr = row_hit_rect(i);
-            fill_round_rect(g, hr.x, hr.y, hr.w, hr.h, 6.0, COL_CONTROL_HOVER);
-        }
-        draw_text(g, label, CARD_X + 18.0, ry, 348.0, ROW_H, 13.0, false, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-        draw_toggle(g, row_toggle_rect(i), st.toggle_anim[i], hovered);
-        if i < 3 {
-            fill_rect(g, CARD_X + 16.0, ry + ROW_H - 1.0, CARD_W - 32.0, 1.0, COL_DIVIDER);
-        }
-    }
-
-    // --- Section 2: HOTKEY ---
-    draw_text(g, "GLOBAL HOTKEY", CARD_X + 2.0, HOTKEY_Y - 19.0, 200.0, 14.0, 10.5, true, COL_TEXT_MUTED, StringAlignmentNear, StringAlignmentCenter);
-    fill_round_rect(g, CARD_X, HOTKEY_Y, CARD_W, HOTKEY_H, 10.0, COL_CARD);
-    stroke_round_rect(g, CARD_X, HOTKEY_Y, CARD_W, HOTKEY_H, 10.0, COL_CARD_BORDER, 1.0);
-
-    let hk_tog_hover = st.hover == Some(HitId::ToggleHotkey);
-    draw_toggle(g, hotkey_toggle_rect(), st.toggle_anim[4], hk_tog_hover);
-    draw_text(g, "Enable capture shortcut", CARD_X + 64.0, HOTKEY_Y, 190.0, HOTKEY_H, 13.0, false, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-
-    let hk_box_hover = st.hover == Some(HitId::HotkeyBox);
-    let hk_bg = if !st.cfg.hotkey_enabled {
-        0xFF_EFEFEF
-    } else if hk_box_hover && !st.recording_hotkey {
-        COL_CONTROL_HOVER
-    } else {
-        COL_CONTROL
-    };
-    let hk_border = if st.recording_hotkey {
-        COL_ACCENT
-    } else if hk_box_hover && st.cfg.hotkey_enabled {
-        0xFF_999999
-    } else {
-        COL_CARD_BORDER
-    };
-    fill_round_rect(g, HK_BOX.x, HK_BOX.y, HK_BOX.w, HK_BOX.h, 7.0, hk_bg);
-    stroke_round_rect(g, HK_BOX.x, HK_BOX.y, HK_BOX.w, HK_BOX.h, 7.0, hk_border, if st.recording_hotkey { 1.8 } else { 1.0 });
-
-    let hk_text = if st.recording_hotkey {
-        "Press any key...".to_string()
-    } else {
-        format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk)
-    };
-    let hk_fg = if !st.cfg.hotkey_enabled {
-        COL_TEXT_DIM
-    } else if st.recording_hotkey {
-        COL_ACCENT
-    } else {
-        COL_TEXT
-    };
-    draw_text(g, &hk_text, HK_BOX.x, HK_BOX.y, HK_BOX.w, HK_BOX.h, 12.5, true, hk_fg, StringAlignmentCenter, StringAlignmentCenter);
-
-    // --- Section 3: SAVE LOCATION ---
-    draw_text(g, "SAVE LOCATION", CARD_X + 2.0, SAVEDIR_Y - 19.0, 200.0, 14.0, 10.5, true, COL_TEXT_MUTED, StringAlignmentNear, StringAlignmentCenter);
-    fill_round_rect(g, CARD_X, SAVEDIR_Y, CARD_W, SAVEDIR_H, 10.0, COL_CARD);
-    stroke_round_rect(g, CARD_X, SAVEDIR_Y, CARD_W, SAVEDIR_H, 10.0, COL_CARD_BORDER, 1.0);
-
-    fill_round_rect(g, PATH_BOX.x, PATH_BOX.y, PATH_BOX.w, PATH_BOX.h, 7.0, COL_CONTROL);
-    stroke_round_rect(g, PATH_BOX.x, PATH_BOX.y, PATH_BOX.w, PATH_BOX.h, 7.0, COL_CARD_BORDER, 1.0);
-    let shown_dir = ellipsize_path(&st.cfg.save_dir, 34);
-    draw_text(g, &shown_dir, PATH_BOX.x + 12.0, PATH_BOX.y, PATH_BOX.w - 18.0, PATH_BOX.h, 12.0, false, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-
-    let rs_hover = st.hover == Some(HitId::ResetDir);
-    let rs_bg = if rs_hover { COL_CONTROL_HOVER } else { COL_CONTROL };
-    fill_round_rect(g, BTN_RESET_DIR.x, BTN_RESET_DIR.y, BTN_RESET_DIR.w, BTN_RESET_DIR.h, 5.0, rs_bg);
-    stroke_round_rect(g, BTN_RESET_DIR.x, BTN_RESET_DIR.y, BTN_RESET_DIR.w, BTN_RESET_DIR.h, 5.0, COL_CARD_BORDER, 1.0);
-    draw_text(g, "Reset", BTN_RESET_DIR.x, BTN_RESET_DIR.y, BTN_RESET_DIR.w, BTN_RESET_DIR.h, 11.5, false, COL_TEXT_MUTED, StringAlignmentCenter, StringAlignmentCenter);
-
-    let br_hover = st.hover == Some(HitId::BrowseDir);
-    let br_bg = if br_hover { COL_CONTROL_HOVER } else { COL_CONTROL };
-    let br_border = if br_hover { COL_ACCENT } else { COL_CARD_BORDER };
-    fill_round_rect(g, BTN_BROWSE.x, BTN_BROWSE.y, BTN_BROWSE.w, BTN_BROWSE.h, 7.0, br_bg);
-    stroke_round_rect(g, BTN_BROWSE.x, BTN_BROWSE.y, BTN_BROWSE.w, BTN_BROWSE.h, 7.0, br_border, 1.0);
-    draw_text(g, "Browse...", BTN_BROWSE.x, BTN_BROWSE.y, BTN_BROWSE.w, BTN_BROWSE.h, 12.0, true, COL_TEXT, StringAlignmentCenter, StringAlignmentCenter);
-
-    let next_name = next_screenshot_name(&st.cfg.save_dir, st.cfg.save_format.ext());
-    let preview = format!("Next file: {}  (sequential numbering)", next_name);
-    draw_text(g, &preview, PATH_BOX.x + 2.0, PATH_BOX.y + PATH_BOX.h + 7.0, CARD_W - 36.0, 18.0, 11.5, false, COL_ACCENT, StringAlignmentNear, StringAlignmentCenter);
-
-    // --- Section 4: SAVE FORMAT ---
-    draw_text(g, "SAVE FORMAT", CARD_X + 2.0, FORMAT_Y - 19.0, 200.0, 14.0, 10.5, true, COL_TEXT_MUTED, StringAlignmentNear, StringAlignmentCenter);
-    fill_round_rect(g, CARD_X, FORMAT_Y, CARD_W, FORMAT_H, 10.0, COL_CARD);
-    stroke_round_rect(g, CARD_X, FORMAT_Y, CARD_W, FORMAT_H, 10.0, COL_CARD_BORDER, 1.0);
-
-    draw_text(g, "Default format (100% quality)", CARD_X + 18.0, FORMAT_Y, 225.0, FORMAT_H, 12.5, false, COL_TEXT, StringAlignmentNear, StringAlignmentCenter);
-
-    // Segmented control
-    fill_round_rect(g, FMT_PNG_BOX.x - 3.0, FMT_PNG_BOX.y - 3.0, 182.0, 34.0, 7.0, COL_CONTROL);
-    stroke_round_rect(g, FMT_PNG_BOX.x - 3.0, FMT_PNG_BOX.y - 3.0, 182.0, 34.0, 7.0, COL_CARD_BORDER, 1.0);
-    let is_png = st.cfg.save_format == SaveFormat::Png;
-    let is_jpg = st.cfg.save_format == SaveFormat::Jpeg;
-    let is_bmp = st.cfg.save_format == SaveFormat::Bmp;
-    if is_png {
-        fill_round_rect(g, FMT_PNG_BOX.x, FMT_PNG_BOX.y, FMT_PNG_BOX.w, FMT_PNG_BOX.h, 5.0, COL_PRIMARY);
-    } else if st.hover == Some(HitId::FmtPng) {
-        fill_round_rect(g, FMT_PNG_BOX.x, FMT_PNG_BOX.y, FMT_PNG_BOX.w, FMT_PNG_BOX.h, 5.0, COL_CONTROL_HOVER);
-    }
-    if is_jpg {
-        fill_round_rect(g, FMT_JPG_BOX.x, FMT_JPG_BOX.y, FMT_JPG_BOX.w, FMT_JPG_BOX.h, 5.0, COL_PRIMARY);
-    } else if st.hover == Some(HitId::FmtJpg) {
-        fill_round_rect(g, FMT_JPG_BOX.x, FMT_JPG_BOX.y, FMT_JPG_BOX.w, FMT_JPG_BOX.h, 5.0, COL_CONTROL_HOVER);
-    }
-    if is_bmp {
-        fill_round_rect(g, FMT_BMP_BOX.x, FMT_BMP_BOX.y, FMT_BMP_BOX.w, FMT_BMP_BOX.h, 5.0, COL_PRIMARY);
-    } else if st.hover == Some(HitId::FmtBmp) {
-        fill_round_rect(g, FMT_BMP_BOX.x, FMT_BMP_BOX.y, FMT_BMP_BOX.w, FMT_BMP_BOX.h, 5.0, COL_CONTROL_HOVER);
-    }
-    draw_text(g, "PNG", FMT_PNG_BOX.x, FMT_PNG_BOX.y, FMT_PNG_BOX.w, FMT_PNG_BOX.h, 12.0, true, if is_png { 0xFF_FFFFFF } else { COL_TEXT_MUTED }, StringAlignmentCenter, StringAlignmentCenter);
-    draw_text(g, "JPEG", FMT_JPG_BOX.x, FMT_JPG_BOX.y, FMT_JPG_BOX.w, FMT_JPG_BOX.h, 12.0, true, if is_jpg { 0xFF_FFFFFF } else { COL_TEXT_MUTED }, StringAlignmentCenter, StringAlignmentCenter);
-    draw_text(g, "BMP", FMT_BMP_BOX.x, FMT_BMP_BOX.y, FMT_BMP_BOX.w, FMT_BMP_BOX.h, 12.0, true, if is_bmp { 0xFF_FFFFFF } else { COL_TEXT_MUTED }, StringAlignmentCenter, StringAlignmentCenter);
-
-    // --- Footer Buttons (>= 10px gap) ---
-    let cancel_bg = if st.hover == Some(HitId::BtnCancel) { COL_CONTROL_HOVER } else { COL_CARD };
-    fill_round_rect(g, BTN_CANCEL.x, BTN_CANCEL.y, BTN_CANCEL.w, BTN_CANCEL.h, 7.0, cancel_bg);
-    stroke_round_rect(g, BTN_CANCEL.x, BTN_CANCEL.y, BTN_CANCEL.w, BTN_CANCEL.h, 7.0, COL_CARD_BORDER, 1.0);
-    draw_text(g, "Cancel", BTN_CANCEL.x, BTN_CANCEL.y, BTN_CANCEL.w, BTN_CANCEL.h, 12.5, false, COL_TEXT, StringAlignmentCenter, StringAlignmentCenter);
-
-    let save_bg = if st.hover == Some(HitId::BtnSave) { COL_PRIMARY_HOVER } else { COL_PRIMARY };
-    fill_round_rect(g, BTN_SAVE.x, BTN_SAVE.y, BTN_SAVE.w, BTN_SAVE.h, 7.0, save_bg);
-    draw_text(g, "Save", BTN_SAVE.x, BTN_SAVE.y, BTN_SAVE.w, BTN_SAVE.h, 12.5, true, 0xFF_FFFFFF, StringAlignmentCenter, StringAlignmentCenter);
-
+    paint_options_into(st, g);
     GdipDeleteGraphics(g);
     BitBlt(hdc, 0, 0, st.w, st.h, st.bb_dc, 0, 0, SRCCOPY);
+}
+
+/// Renders the exact 2x-supersampled Options dialog surface to PNG for `--selftest`.
+pub(crate) fn render_options_preview(
+    path: &str,
+    cfg: &Config,
+    autostart: bool,
+    info_open: bool,
+    recording_hotkey: bool,
+    scale: f32,
+) -> Result<(), String> {
+    let pw = ((CLIENT_W as f32) * scale).round() as i32;
+    let ph = ((CLIENT_H as f32) * scale).round() as i32;
+    let ss_w = (pw as f32 * SUPERSAMPLE).round() as i32;
+    let ss_h = (ph as f32 * SUPERSAMPLE).round() as i32;
+    let mut ss_buf = vec![0u8; (ss_w * ss_h * 4) as usize];
+    let mut bgra = vec![0u8; (pw * ph * 4) as usize];
+    let toggles = [
+        if cfg.show_notifications { 1.0 } else { 0.0 },
+        if cfg.keep_selection { 1.0 } else { 0.0 },
+        if cfg.capture_cursor { 1.0 } else { 0.0 },
+        if autostart { 1.0 } else { 0.0 },
+        if cfg.prioritize_screenshot { 1.0 } else { 0.0 },
+        if cfg.hotkey_enabled { 1.0 } else { 0.0 },
+    ];
+    unsafe {
+        let mut ss_bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(ss_w, ss_h, ss_w * 4, PixelFormat32bppARGB, ss_buf.as_mut_ptr(), &mut ss_bmp) != 0
+            || ss_bmp.is_null()
+        {
+            return Err("GdipCreateBitmapFromScan0 failed for options supersample".into());
+        }
+        let mut ss_g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(ss_bmp, &mut ss_g) == 0 && !ss_g.is_null() {
+            let mut fonts = OptFonts::create(scale * SUPERSAMPLE);
+            paint_options_surface(
+                ss_g,
+                &fonts,
+                OptionsView {
+                    cfg,
+                    toggle_anim: &toggles,
+                    hover: None,
+                    info_pinned: info_open,
+                    recording_hotkey,
+                    scale,
+                },
+            );
+            fonts.destroy();
+            GdipDeleteGraphics(ss_g);
+        }
+
+        let mut dst_bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(pw, ph, pw * 4, PixelFormat32bppARGB, bgra.as_mut_ptr(), &mut dst_bmp) != 0
+            || dst_bmp.is_null()
+        {
+            GdipDisposeImage(ss_bmp);
+            return Err("GdipCreateBitmapFromScan0 failed for options preview".into());
+        }
+        let mut dst_g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(dst_bmp, &mut dst_g) == 0 && !dst_g.is_null() {
+            GdipSetInterpolationMode(dst_g, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(dst_g, PixelOffsetModeHighQuality);
+            GdipDrawImageRectRectI(
+                dst_g,
+                ss_bmp,
+                0,
+                0,
+                pw,
+                ph,
+                0,
+                0,
+                ss_w,
+                ss_h,
+                UnitPixel,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+            );
+            GdipDeleteGraphics(dst_g);
+        }
+        GdipDisposeImage(dst_bmp);
+        GdipDisposeImage(ss_bmp);
+    }
+    crate::capture::save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
@@ -776,16 +1334,18 @@ unsafe fn capture_hotkey_key(vk: u32) {
         mods |= MOD_WIN;
     }
 
-    OPT_STATE.with(|s| {
-        if let Ok(mut b) = s.try_borrow_mut() {
-            if let Some(st) = b.as_mut() {
-                st.cfg.hotkey_mods = mods;
-                st.cfg.hotkey_vk = vk;
-                st.recording_hotkey = false;
-                InvalidateRect(st.hwnd, ptr::null(), 0);
-            }
-        }
+    let cb = OPT_STATE.with(|s| {
+        let mut b = s.try_borrow_mut().ok()?;
+        let st = b.as_mut()?;
+        st.cfg.hotkey_mods = mods;
+        st.cfg.hotkey_vk = vk;
+        let cb = set_recording(st, false);
+        InvalidateRect(st.hwnd, ptr::null(), 0);
+        cb
     });
+    if let Some(f) = cb {
+        f(false);
+    }
 }
 
 unsafe fn do_save_and_close() {
@@ -802,13 +1362,6 @@ unsafe fn do_save_and_close() {
     }
 }
 
-fn loword_i32(lp: LPARAM) -> i32 {
-    (lp & 0xFFFF) as u16 as i16 as i32
-}
-fn hiword_i32(lp: LPARAM) -> i32 {
-    ((lp >> 16) & 0xFFFF) as u16 as i16 as i32
-}
-
 unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
@@ -816,8 +1369,8 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
             let hdc = BeginPaint(hwnd, &mut ps);
             OPT_STATE.with(|s| {
-                if let Ok(b) = s.try_borrow() {
-                    if let Some(st) = b.as_ref() {
+                if let Ok(mut b) = s.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
                         paint_options(st, hdc);
                     }
                 }
@@ -835,13 +1388,13 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     let targets = toggle_targets(st);
                     let mut still = false;
-                    for i in 0..5 {
-                        let diff = targets[i] - st.toggle_anim[i];
+                    for (slot, &target) in st.toggle_anim.iter_mut().zip(&targets) {
+                        let diff = target - *slot;
                         if diff.abs() > 0.01 {
-                            st.toggle_anim[i] += diff * 0.34;
+                            *slot += diff * 0.34;
                             still = true;
                         } else {
-                            st.toggle_anim[i] = targets[i];
+                            *slot = target;
                         }
                     }
                     st.animating = still;
@@ -870,7 +1423,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let Ok(mut b) = s.try_borrow_mut() else { return false };
                 let Some(st) = b.as_mut() else { return false };
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let next = hit_test(st, raw_x * inv, raw_y * inv);
+                let next = hit_test(st.cfg.hotkey_enabled, st.info_rect, raw_x * inv, raw_y * inv);
                 if next != st.hover {
                     st.hover = next;
                     return true;
@@ -894,17 +1447,21 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 Save,
             }
 
-            let action = OPT_STATE.with(|s| {
-                let Ok(mut b) = s.try_borrow_mut() else { return ClickAction::None };
-                let Some(st) = b.as_mut() else { return ClickAction::None };
+            let (action, rec_cb) = OPT_STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return (ClickAction::None, None) };
+                let Some(st) = b.as_mut() else { return (ClickAction::None, None) };
                 let inv = if st.scale > 0.0 { 1.0 / st.scale } else { 1.0 };
-                let hit = hit_test(st, raw_x * inv, raw_y * inv);
+                let hit = hit_test(st.cfg.hotkey_enabled, st.info_rect, raw_x * inv, raw_y * inv);
 
+                let mut rec_change = None;
                 if hit != Some(HitId::HotkeyBox) && st.recording_hotkey {
-                    st.recording_hotkey = false;
+                    rec_change = set_recording(st, false).map(|f| (f, false));
+                }
+                if hit != Some(HitId::InfoPrioritize) && st.info_pinned {
+                    st.info_pinned = false;
                 }
 
-                match hit {
+                let act = match hit {
                     Some(HitId::ToggleNotify) => {
                         st.cfg.show_notifications = !st.cfg.show_notifications;
                         st.animating = true;
@@ -925,13 +1482,23 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.animating = true;
                         ClickAction::Repaint
                     }
+                    Some(HitId::TogglePrioritize) => {
+                        st.cfg.prioritize_screenshot = !st.cfg.prioritize_screenshot;
+                        st.animating = true;
+                        ClickAction::Repaint
+                    }
+                    Some(HitId::InfoPrioritize) => {
+                        st.info_pinned = !st.info_pinned;
+                        ClickAction::Repaint
+                    }
                     Some(HitId::ToggleHotkey) => {
                         st.cfg.hotkey_enabled = !st.cfg.hotkey_enabled;
                         st.animating = true;
                         ClickAction::Repaint
                     }
                     Some(HitId::HotkeyBox) => {
-                        st.recording_hotkey = !st.recording_hotkey;
+                        let next = !st.recording_hotkey;
+                        rec_change = set_recording(st, next).map(|f| (f, next));
                         ClickAction::Repaint
                     }
                     Some(HitId::BrowseDir) => ClickAction::BrowseDir,
@@ -954,15 +1521,20 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     Some(HitId::BtnCancel) => ClickAction::Cancel,
                     Some(HitId::BtnSave) => ClickAction::Save,
                     None => ClickAction::Repaint,
-                }
+                };
+                (act, rec_change)
             });
+
+            if let Some((f, rec)) = rec_cb {
+                f(rec);
+            }
 
             match action {
                 ClickAction::Repaint => {
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 ClickAction::BrowseDir => {
-                    if let Some(dir) = pick_folder(hwnd) {
+                    if let Some(dir) = pick_folder_modern(hwnd, "Choose folder to save screenshots") {
                         OPT_STATE.with(|s| {
                             if let Ok(mut b) = s.try_borrow_mut() {
                                 if let Some(st) = b.as_mut() {
@@ -986,21 +1558,17 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u32;
-            let recording = OPT_STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|st| st.recording_hotkey))
-                    .unwrap_or(false)
-            });
+            let recording = is_recording_hotkey();
             if recording {
                 if vk == VK_ESCAPE as u32 {
-                    OPT_STATE.with(|s| {
-                        if let Ok(mut b) = s.try_borrow_mut() {
-                            if let Some(st) = b.as_mut() {
-                                st.recording_hotkey = false;
-                            }
-                        }
+                    let cb = OPT_STATE.with(|s| {
+                        let mut b = s.try_borrow_mut().ok()?;
+                        let st = b.as_mut()?;
+                        set_recording(st, false)
                     });
+                    if let Some(f) = cb {
+                        f(false);
+                    }
                     InvalidateRect(hwnd, ptr::null(), 0);
                     return 0;
                 }
@@ -1021,14 +1589,21 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_KEYUP if wparam as u32 == VK_SNAPSHOT => {
-            let recording = OPT_STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|st| st.recording_hotkey))
-                    .unwrap_or(false)
-            });
-            if recording {
+            if is_recording_hotkey() {
                 capture_hotkey_key(VK_SNAPSHOT);
+            }
+            0
+        }
+        0x0008 => {
+            // WM_KILLFOCUS: release hotkey recording so global shortcut re-arms immediately
+            let cb = OPT_STATE.with(|s| {
+                let mut b = s.try_borrow_mut().ok()?;
+                let st = b.as_mut()?;
+                set_recording(st, false)
+            });
+            if let Some(f) = cb {
+                f(false);
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
@@ -1039,9 +1614,11 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ANIM);
             let _ = timeEndPeriod(1);
+            RECORDING_HOTKEY.with(|f| f.set(false));
             OPT_HWND.with(|h| *h.borrow_mut() = 0);
             let taken = OPT_STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.take()));
-            if let Some(st) = taken {
+            if let Some(mut st) = taken {
+                st.fonts.destroy();
                 if st.bb_dc != 0 {
                     if st.bb_old != 0 { SelectObject(st.bb_dc, st.bb_old); }
                     if st.bb_bmp != 0 { DeleteObject(st.bb_bmp); }
@@ -1052,5 +1629,47 @@ unsafe extern "system" fn options_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_keys_split_modifiers_and_single_key() {
+        assert_eq!(hotkey_keys(0, VK_F1), vec!["F1"]);
+        assert_eq!(hotkey_keys(MOD_CONTROL | MOD_SHIFT, 'S' as u32), vec!["Ctrl", "Shift", "S"]);
+    }
+
+    #[test]
+    fn hit_test_matches_all_controls_and_respects_disabled_hotkey() {
+        let info = INFO_ICON_FALLBACK;
+        assert_eq!(hit_test(true, info, 100.0, 120.0), Some(HitId::ToggleNotify));
+        assert_eq!(hit_test(true, info, 100.0, 158.0), Some(HitId::ToggleKeepSel));
+        assert_eq!(hit_test(true, info, 100.0, 196.0), Some(HitId::ToggleCursor));
+        assert_eq!(hit_test(true, info, 100.0, 234.0), Some(HitId::ToggleAutostart));
+        assert_eq!(hit_test(true, info, 100.0, 272.0), Some(HitId::TogglePrioritize));
+        assert_eq!(hit_test(true, info, 190.0, 272.0), Some(HitId::InfoPrioritize));
+        assert_eq!(hit_test(true, info, 100.0, 355.0), Some(HitId::ToggleHotkey));
+        assert_eq!(hit_test(true, info, 410.0, 355.0), Some(HitId::HotkeyBox));
+        assert_eq!(hit_test(false, info, 410.0, 355.0), None);
+        assert_eq!(hit_test(true, info, 386.0, 448.0), Some(HitId::ResetDir));
+        assert_eq!(hit_test(true, info, 462.0, 448.0), Some(HitId::BrowseDir));
+        assert_eq!(hit_test(true, info, 348.0, 511.0), Some(HitId::FmtPng));
+        assert_eq!(hit_test(true, info, 408.0, 511.0), Some(HitId::FmtJpg));
+        assert_eq!(hit_test(true, info, 468.0, 511.0), Some(HitId::FmtBmp));
+        assert_eq!(hit_test(true, info, 365.0, 581.0), Some(HitId::BtnCancel));
+        assert_eq!(hit_test(true, info, 466.0, 581.0), Some(HitId::BtnSave));
+        assert_eq!(hit_test(true, info, 12.0, 12.0), None);
+    }
+
+    #[test]
+    fn right_rail_controls_align_cleanly() {
+        assert_eq!((TOGGLE_X + TOGGLE_W) as i32, INNER_R as i32);
+        assert_eq!((HK_BOX.x + HK_BOX.w) as i32, INNER_R as i32);
+        assert_eq!((BTN_BROWSE.x + BTN_BROWSE.w) as i32, INNER_R as i32);
+        assert_eq!((FMT_TRACK.x + FMT_TRACK.w) as i32, INNER_R as i32);
+        assert_eq!((BTN_SAVE.x + BTN_SAVE.w) as i32, (CARD_X + CARD_W) as i32);
     }
 }

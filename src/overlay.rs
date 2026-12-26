@@ -3,9 +3,17 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use crate::capture::{render_annotations, save_bgra_to_file_with_quality, Annotation, DesktopCapture};
+use crate::capture::{
+    create_geist_font, create_typographic_format, draw_text_pill, estimate_text_pill_bounds,
+    fill_round, lerp_color, measure_text_pill_rect, render_annotations,
+    save_bgra_to_file_with_quality, stroke_round, stroke_round_dashed, text_pill_padding,
+    Annotation, DesktopCapture, TextEdit,
+};
 use crate::clipboard::copy_bgra_reliable;
-use crate::config::SaveFormat;
+use crate::config::{
+    SaveFormat, MAX_MARKER_SIZE, MAX_STROKE_SIZE, MAX_TEXT_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE,
+    MIN_TEXT_SIZE,
+};
 use crate::win32::*;
 
 pub struct CaptureOptions {
@@ -15,14 +23,29 @@ pub struct CaptureOptions {
     pub jpeg_quality: u8,
     pub save_dir: String,
     pub draw_color: u32,
+    pub text_size: u32,
+    pub stroke_size: u32,
+    pub marker_size: u32,
     pub on_selection_saved: fn(RECT),
     pub on_color_changed: fn(u32),
+    pub on_text_size_changed: fn(u32),
+    pub on_stroke_size_changed: fn(u32),
+    pub on_marker_size_changed: fn(u32),
 }
 
 const OVERLAY_CLASS: &str = "Cishoot.Overlay";
-const ID_TEXT_EDIT: isize = 5001;
 const TIMER_FRAME: usize = 1;
 const FRAME_MS: u32 = 16; // ~60 FPS pacing
+const TEXT_SIZE_STEP: i32 = 4;
+const STROKE_SIZE_STEP: i32 = 2;
+const MARKER_SIZE_STEP: i32 = 4;
+
+const BAR_PAD: i32 = 5;
+const ACT_BTN_SIZE: i32 = 42;
+const ACT_BTN_GAP: i32 = 4;
+const EDIT_BTN_SIZE: i32 = 40;
+const EDIT_BTN_GAP: i32 = 3;
+const SIZE_READOUT_W: i32 = 48;
 
 const PALETTE: &[u32] = &[
     0xFFFF_3B30, // Red
@@ -34,6 +57,37 @@ const PALETTE: &[u32] = &[
     0xFFFF_FFFF, // White
     0xFF1C_1C1E, // Black
 ];
+
+const PALETTE_NAMES: &[&str] = &[
+    "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "White", "Black",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TooltipSide {
+    Below,
+    Side,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct TooltipSpec {
+    pub(crate) label: &'static str,
+    pub(crate) keys: &'static [&'static str],
+    pub(crate) swatch: Option<u32>,
+}
+
+const TT_HEIGHT: i32 = 42;
+const TT_PAD_X: i32 = 15;
+const TT_GAP_KEYS: i32 = 11;
+const TT_KEY_GAP: i32 = 5;
+const TT_KEY_H: i32 = 26;
+const TT_KEY_PAD_X: i32 = 8;
+const TT_KEY_MIN_W: i32 = 26;
+const TT_SWATCH_SIZE: i32 = 16;
+const TT_SWATCH_GAP: i32 = 9;
+const TT_RADIUS: f32 = 9.0;
+const TT_KEY_RADIUS: f32 = 6.0;
+const TT_LABEL_FONT_PX: f32 = 17.0;
+const TT_KEY_FONT_PX: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -60,12 +114,28 @@ enum DragMode {
     ResizeSW,
     ResizeW,
     Drawing,
+    MovingText,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarGroup {
+    Action,
+    Edit,
+    Size,
 }
 
 #[derive(Clone, Copy)]
 struct ToolbarButton {
     rect: RECT,
     kind: ButtonKind,
+    group: BarGroup,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TooltipFonts {
+    pub label: *mut GpFont,
+    pub key: *mut GpFont,
+    pub fmt: *mut GpStringFormat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +146,9 @@ enum ButtonKind {
     Copy,
     Save,
     Close,
+    TextDec,
+    TextReadout,
+    TextInc,
 }
 
 struct OverlayState {
@@ -96,17 +169,34 @@ struct OverlayState {
     active_ann: Option<Annotation>,
     buttons: Vec<ToolbarButton>,
     hover_btn: Option<usize>,
-    hover_anim: [f32; 16],
+    hover_anim: [f32; 20],
+    tooltip_spec: Option<TooltipSpec>,
+    tooltip_rect: RECT,
+    tooltip_anim: f32,
     ui_reveal: f32,
     dash_offset: f32,
     last_frame: Instant,
     last_paint: Instant,
-    text_edit: HWND,
+    text_size: u32,
+    stroke_size: u32,
+    marker_size: u32,
+    text_active: bool,
     text_pos: (f32, f32),
-    text_font: HFONT,
+    text_buf: String,
+    text_cursor: usize,
+    text_blink: f32,
+    pending_surrogate: Option<u16>,
+    hover_text: Option<usize>,
+    drag_text_idx: Option<usize>,
+    drag_text_origin: (f32, f32),
+    drag_text_size: (f32, f32),
     pill_fam: *mut GpFontFamily,
     pill_font: *mut GpFont,
     pill_fmt: *mut GpStringFormat,
+    tooltip_fam: *mut GpFontFamily,
+    tooltip_font: *mut GpFont,
+    tooltip_key_font: *mut GpFont,
+    tooltip_fmt: *mut GpStringFormat,
     bb_dc: HDC,
     bb_bmp: HBITMAP,
     bb_old: HGDIOBJ,
@@ -120,6 +210,9 @@ struct OverlayState {
     save_dir: String,
     on_selection_saved: fn(RECT),
     on_color_changed: fn(u32),
+    on_text_size_changed: fn(u32),
+    on_stroke_size_changed: fn(u32),
+    on_marker_size_changed: fn(u32),
     on_notify: fn(String, String, u32),
     closing: bool,
 }
@@ -215,22 +308,23 @@ pub fn start_capture_overlay(
         let src_old = SelectObject(src_dc, capture.hbmp_dim);
         ReleaseDC(hwnd, wdc);
 
-        let font_name = wide("Segoe UI");
-        let text_font = CreateFontW(
-            -20, 0, 0, 0, FW_BOLD, 0, 0, 0,
-            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-            font_name.as_ptr(),
-        );
-
-        let mut pill_fam: *mut GpFontFamily = ptr::null_mut();
-        let mut pill_font: *mut GpFont = ptr::null_mut();
+        let (pill_fam, pill_font) = create_geist_font(13.5, true);
         let mut pill_fmt: *mut GpStringFormat = ptr::null_mut();
-        if GdipCreateFontFamilyFromName(font_name.as_ptr(), ptr::null(), &mut pill_fam) == 0 && !pill_fam.is_null() {
-            let _ = GdipCreateFont(pill_fam, 11.5, FontStyleBold, UnitPixel, &mut pill_font);
-        }
         if GdipCreateStringFormat(0, 0, &mut pill_fmt) == 0 && !pill_fmt.is_null() {
             GdipSetStringFormatAlign(pill_fmt, StringAlignmentCenter);
             GdipSetStringFormatLineAlign(pill_fmt, StringAlignmentCenter);
+        }
+        let (tooltip_fam, tooltip_font) = create_geist_font(TT_LABEL_FONT_PX, true);
+        let mut tooltip_key_font: *mut GpFont = ptr::null_mut();
+        if !tooltip_fam.is_null()
+            && GdipCreateFont(tooltip_fam, TT_KEY_FONT_PX, FontStyleBold, UnitPixel, &mut tooltip_key_font) != 0
+        {
+            tooltip_key_font = ptr::null_mut();
+        }
+        let tooltip_fmt = create_typographic_format();
+        if !tooltip_fmt.is_null() {
+            GdipSetStringFormatAlign(tooltip_fmt, StringAlignmentCenter);
+            GdipSetStringFormatLineAlign(tooltip_fmt, StringAlignmentCenter);
         }
 
         let clamped_sel = opts.initial_sel.and_then(|r| {
@@ -269,17 +363,34 @@ pub fn start_capture_overlay(
                 active_ann: None,
                 buttons: Vec::new(),
                 hover_btn: None,
-                hover_anim: [0.0; 16],
+                hover_anim: [0.0; 20],
+                tooltip_spec: None,
+                tooltip_rect: RECT::default(),
+                tooltip_anim: 0.0,
                 ui_reveal: 0.0,
                 dash_offset: 0.0,
                 last_frame: now,
                 last_paint: now,
-                text_edit: 0,
+                text_size: opts.text_size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
+                stroke_size: opts.stroke_size.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE),
+                marker_size: opts.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
+                text_active: false,
                 text_pos: (0.0, 0.0),
-                text_font,
+                text_buf: String::new(),
+                text_cursor: 0,
+                text_blink: 0.0,
+                pending_surrogate: None,
+                hover_text: None,
+                drag_text_idx: None,
+                drag_text_origin: (0.0, 0.0),
+                drag_text_size: (0.0, 0.0),
                 pill_fam,
                 pill_font,
                 pill_fmt,
+                tooltip_fam,
+                tooltip_font,
+                tooltip_key_font,
+                tooltip_fmt,
                 bb_dc,
                 bb_bmp,
                 bb_old,
@@ -293,6 +404,9 @@ pub fn start_capture_overlay(
                 save_dir: opts.save_dir,
                 on_selection_saved: opts.on_selection_saved,
                 on_color_changed: opts.on_color_changed,
+                on_text_size_changed: opts.on_text_size_changed,
+                on_stroke_size_changed: opts.on_stroke_size_changed,
+                on_marker_size_changed: opts.on_marker_size_changed,
                 on_notify,
                 closing: false,
             });
@@ -316,13 +430,8 @@ unsafe fn close_overlay() {
         st.closing = true;
         KillTimer(st.hwnd, TIMER_FRAME);
         let _ = timeEndPeriod(1);
-        if st.text_edit != 0 {
-            DestroyWindow(st.text_edit);
-            st.text_edit = 0;
-        }
-        if st.text_font != 0 {
-            DeleteObject(st.text_font);
-        }
+        st.text_active = false;
+        st.text_buf.clear();
         if !st.pill_fmt.is_null() {
             GdipDeleteStringFormat(st.pill_fmt);
         }
@@ -331,6 +440,18 @@ unsafe fn close_overlay() {
         }
         if !st.pill_fam.is_null() {
             GdipDeleteFontFamily(st.pill_fam);
+        }
+        if !st.tooltip_fmt.is_null() {
+            GdipDeleteStringFormat(st.tooltip_fmt);
+        }
+        if !st.tooltip_key_font.is_null() {
+            GdipDeleteFont(st.tooltip_key_font);
+        }
+        if !st.tooltip_font.is_null() {
+            GdipDeleteFont(st.tooltip_font);
+        }
+        if !st.tooltip_fam.is_null() {
+            GdipDeleteFontFamily(st.tooltip_fam);
         }
         if st.src_dc != 0 {
             if st.src_old != 0 {
@@ -396,7 +517,7 @@ fn annotation_bounds(ann: &Annotation) -> Option<RECT> {
         Annotation::Line { start, end, width, .. }
         | Annotation::Arrow { start, end, width, .. }
         | Annotation::Rect { start, end, width, .. } => {
-            let pad = (width + 26.0).ceil() as i32; // arrowhead + glow + settle pulse
+            let pad = (width * 2.8 + 24.0).ceil() as i32; // arrowhead + glow + settle pulse
             Some(RECT::new(
                 start.0.min(end.0).floor() as i32 - pad,
                 start.1.min(end.1).floor() as i32 - pad,
@@ -405,12 +526,7 @@ fn annotation_bounds(ann: &Annotation) -> Option<RECT> {
             ))
         }
         Annotation::Text { pos, text, size, .. } => {
-            let chars = text.chars().count().max(1) as f32;
-            let est_w = (chars * size * 0.72 + 24.0).ceil() as i32;
-            let est_h = (size * 1.8 + 16.0).ceil() as i32;
-            let x = pos.0.floor() as i32;
-            let y = pos.1.floor() as i32;
-            Some(RECT::new(x - 12, y - 12, x + est_w + 12, y + est_h + 12))
+            Some(estimate_text_pill_bounds(*pos, text, *size, false))
         }
     }
 }
@@ -438,7 +554,240 @@ fn ui_bounds(st: &OverlayState) -> Option<RECT> {
             b = union_rect(b, ab);
         }
     }
+    if st.text_active {
+        let tb = estimate_text_pill_bounds(st.text_pos, &st.text_buf, st.text_size as f32, true);
+        b = union_rect(b, tb);
+    }
+    if st.tooltip_spec.is_some() && st.tooltip_anim > 0.01 {
+        b = union_rect(b, inflate_rect(st.tooltip_rect, 14));
+    }
     Some(clamp_rect(b, st.capture.width, st.capture.height))
+}
+
+fn tooltip_spec_for_button(kind: ButtonKind, cur_color: u32) -> Option<TooltipSpec> {
+    let spec = |label: &'static str, keys: &'static [&'static str]| {
+        Some(TooltipSpec { label, keys, swatch: None })
+    };
+    match kind {
+        ButtonKind::Copy => spec("Copy", &["Ctrl", "C"]),
+        ButtonKind::Save => spec("Save", &["Ctrl", "S"]),
+        ButtonKind::Close => spec("Close", &["Esc"]),
+        ButtonKind::Tool(Tool::Pen) => spec("Pen", &[]),
+        ButtonKind::Tool(Tool::Line) => spec("Line", &[]),
+        ButtonKind::Tool(Tool::Arrow) => spec("Arrow", &[]),
+        ButtonKind::Tool(Tool::Rect) => spec("Rectangle", &[]),
+        ButtonKind::Tool(Tool::Marker) => spec("Marker", &[]),
+        ButtonKind::Tool(Tool::Text) => spec("Text", &[]),
+        ButtonKind::Color => Some(TooltipSpec { label: "Color", keys: &[], swatch: Some(cur_color) }),
+        ButtonKind::Undo => spec("Undo", &["Ctrl", "Z"]),
+        ButtonKind::TextDec => spec("Decrease size", &["Ctrl", "−"]),
+        ButtonKind::TextInc => spec("Increase size", &["Ctrl", "+"]),
+        ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => None,
+    }
+}
+
+fn tooltip_side_for_button(kind: ButtonKind) -> TooltipSide {
+    match kind {
+        ButtonKind::Copy
+        | ButtonKind::Save
+        | ButtonKind::Close
+        | ButtonKind::TextDec
+        | ButtonKind::TextInc => TooltipSide::Below,
+        _ => TooltipSide::Side,
+    }
+}
+
+fn compute_tooltip_rect(
+    anchor: RECT,
+    side: TooltipSide,
+    size: (i32, i32),
+    sel: RECT,
+    mon: RECT,
+    avoid: Option<RECT>,
+    panel_gap: i32,
+) -> RECT {
+    let (tw, th) = size;
+    let margin = 4;
+    match side {
+        TooltipSide::Below => {
+            let cx = (anchor.left + anchor.right) / 2;
+            let mut x = cx - tw / 2;
+            if x < mon.left + margin {
+                x = mon.left + margin;
+            }
+            if x + tw > mon.right - margin {
+                x = (mon.right - margin - tw).max(mon.left + margin);
+            }
+            let mut y = anchor.bottom + panel_gap;
+            let cand = RECT::new(x, y, x + tw, y + th);
+            let blocked_below = y + th > mon.bottom - margin
+                || avoid.map(|av| rects_overlap(cand, av)).unwrap_or(false);
+            if blocked_below {
+                y = (anchor.top - panel_gap - th).max(mon.top + margin);
+            }
+            RECT::new(x, y, x + tw, y + th)
+        }
+        TooltipSide::Side => {
+            let bar_on_left = anchor.left < sel.left;
+            let mut x = if bar_on_left {
+                anchor.left - panel_gap - tw
+            } else {
+                anchor.right + panel_gap
+            };
+            if bar_on_left && x < mon.left + margin {
+                x = anchor.right + panel_gap;
+            } else if !bar_on_left && x + tw > mon.right - margin {
+                x = anchor.left - panel_gap - tw;
+            }
+            x = x.clamp(mon.left + margin, (mon.right - margin - tw).max(mon.left + margin));
+            let cy = (anchor.top + anchor.bottom) / 2;
+            let y = (cy - th / 2).clamp(mon.top + margin, (mon.bottom - margin - th).max(mon.top + margin));
+            RECT::new(x, y, x + tw, y + th)
+        }
+    }
+}
+
+unsafe fn measure_str_w(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    text: &str,
+    hint: i32,
+) -> i32 {
+    if !g.is_null() && !font.is_null() && !fmt.is_null() {
+        GdipSetTextRenderingHint(g, hint);
+        let wl: Vec<u16> = text.encode_utf16().collect();
+        let layout = RectF { x: 0.0, y: 0.0, width: 1000.0, height: 100.0 };
+        let mut bbox = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        let mut fitted = 0i32;
+        let mut lines = 0i32;
+        let ok = GdipMeasureString(
+            g,
+            wl.as_ptr(),
+            wl.len() as i32,
+            font,
+            &layout,
+            fmt,
+            &mut bbox,
+            &mut fitted,
+            &mut lines,
+        );
+        if ok == 0 && bbox.width > 0.0 {
+            return bbox.width.ceil() as i32;
+        }
+    }
+    (text.chars().count() as i32 * 9).max(8)
+}
+
+pub(crate) unsafe fn measure_tooltip_on_graphics(
+    g: *mut GpGraphics,
+    label_font: *mut GpFont,
+    key_font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    spec: TooltipSpec,
+    hint: i32,
+) -> (i32, i32) {
+    let mut w = TT_PAD_X * 2;
+    if spec.swatch.is_some() {
+        w += TT_SWATCH_SIZE + TT_SWATCH_GAP;
+    }
+    let lw = measure_str_w(g, label_font, fmt, spec.label, hint) + 2;
+    w += lw;
+    if !spec.keys.is_empty() {
+        w += TT_GAP_KEYS;
+        for (i, k) in spec.keys.iter().enumerate() {
+            if i > 0 {
+                w += TT_KEY_GAP;
+            }
+            let kw = (measure_str_w(g, key_font, fmt, k, hint) + TT_KEY_PAD_X * 2).max(TT_KEY_MIN_W);
+            w += kw;
+        }
+    }
+    (w.max(64), TT_HEIGHT)
+}
+
+unsafe fn measure_tooltip_size(
+    dc: HDC,
+    label_font: *mut GpFont,
+    key_font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    spec: TooltipSpec,
+) -> (i32, i32) {
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if !label_font.is_null() && !fmt.is_null() && dc != 0 && GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
+        let sz = measure_tooltip_on_graphics(g, label_font, key_font, fmt, spec, TextRenderingHintAntiAliasGridFit);
+        GdipDeleteGraphics(g);
+        return sz;
+    }
+    measure_tooltip_on_graphics(ptr::null_mut(), label_font, key_font, fmt, spec, TextRenderingHintAntiAliasGridFit)
+}
+
+fn clear_tooltip(st: &mut OverlayState) {
+    st.hover_btn = None;
+    st.color_hover = None;
+    st.tooltip_spec = None;
+    st.tooltip_anim = 0.0;
+}
+
+unsafe fn update_tooltip(st: &mut OverlayState) {
+    let Some(sel_raw) = st.sel else {
+        st.tooltip_spec = None;
+        st.tooltip_anim = 0.0;
+        return;
+    };
+    if st.drag != DragMode::None {
+        st.tooltip_spec = None;
+        st.tooltip_anim = 0.0;
+        return;
+    }
+    let sel = sel_raw.normalized();
+    let mon = active_monitor_bounds(st, sel);
+
+    let target: Option<(TooltipSpec, RECT, TooltipSide, Option<RECT>, i32)> =
+        if let Some(ci) = st.color_hover {
+            if st.color_picker_open {
+                color_picker_rects(st).and_then(|(cp_rect, swatches)| {
+                    let sw = *swatches.get(ci)?;
+                    let name = *PALETTE_NAMES.get(ci)?;
+                    let swatch = *PALETTE.get(ci)?;
+                    let anchor = RECT::new(sw.left, cp_rect.top, sw.right, cp_rect.bottom);
+                    Some((
+                        TooltipSpec { label: name, keys: &[], swatch: Some(swatch) },
+                        anchor,
+                        TooltipSide::Below,
+                        None,
+                        8,
+                    ))
+                })
+            } else {
+                None
+            }
+        } else if let Some(bi) = st.hover_btn {
+            st.buttons.get(bi).and_then(|btn| {
+                let spec = tooltip_spec_for_button(btn.kind, current_color(st))?;
+                let side = tooltip_side_for_button(btn.kind);
+                let avoid = if st.color_picker_open || st.color_picker_anim > 0.01 {
+                    color_picker_rects(st).map(|(cp, _)| cp)
+                } else {
+                    None
+                };
+                Some((spec, btn.rect, side, avoid, BAR_PAD + 8))
+            })
+        } else {
+            None
+        };
+
+    if let Some((spec, anchor, side, avoid, gap)) = target {
+        let (tw, th) = measure_tooltip_size(
+            st.bb_dc,
+            st.tooltip_font,
+            st.tooltip_key_font,
+            st.tooltip_fmt,
+            spec,
+        );
+        st.tooltip_rect = compute_tooltip_rect(anchor, side, (tw, th), sel, mon, avoid, gap);
+        st.tooltip_spec = Some(spec);
+    }
 }
 
 fn active_monitor_bounds(st: &OverlayState, r: RECT) -> RECT {
@@ -469,20 +818,55 @@ fn active_monitor_bounds(st: &OverlayState, r: RECT) -> RECT {
 }
 
 fn action_bar_rect(r: RECT, mon: RECT) -> RECT {
-    let gap = 2;
-    let pad = 4;
-    let act_bs = 30;
-    let act_w = pad * 2 + 3 * act_bs + 2 * gap;
-    let act_h = act_bs + pad * 2;
+    let act_w = BAR_PAD * 2 + 3 * ACT_BTN_SIZE + 2 * ACT_BTN_GAP;
+    let act_h = ACT_BTN_SIZE + BAR_PAD * 2;
     let mut act_x = (r.right - act_w).max(mon.left + 4);
     if act_x + act_w > mon.right - 4 {
         act_x = (mon.right - act_w - 4).max(mon.left + 4);
     }
-    let mut act_y = r.bottom + 6;
+    let mut act_y = r.bottom + 8;
     if act_y + act_h > mon.bottom - 4 {
-        act_y = (r.top - act_h - 6).max(mon.top + 4);
+        act_y = (r.top - act_h - 8).max(mon.top + 4);
     }
     RECT::new(act_x, act_y, act_x + act_w, act_y + act_h)
+}
+
+fn active_size_info(st: &OverlayState) -> Option<(u32, u32, u32, i32)> {
+    if st.text_active || st.tool == Tool::Text {
+        Some((st.text_size, MIN_TEXT_SIZE, MAX_TEXT_SIZE, TEXT_SIZE_STEP))
+    } else if st.tool == Tool::Marker {
+        Some((st.marker_size, MIN_MARKER_SIZE, MAX_MARKER_SIZE, MARKER_SIZE_STEP))
+    } else if matches!(st.tool, Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect) {
+        Some((st.stroke_size, MIN_STROKE_SIZE, MAX_STROKE_SIZE, STROKE_SIZE_STEP))
+    } else {
+        None
+    }
+}
+
+fn text_bar_visible(st: &OverlayState) -> bool {
+    st.sel.is_some() && active_size_info(st).is_some()
+}
+
+fn text_bar_rect(r: RECT, mon: RECT) -> RECT {
+    let act = action_bar_rect(r, mon);
+    let gap = 3;
+    let w = BAR_PAD * 2 + ACT_BTN_SIZE + gap + SIZE_READOUT_W + gap + ACT_BTN_SIZE;
+    let h = BAR_PAD * 2 + ACT_BTN_SIZE;
+
+    let mut x = act.left - w - 8;
+    let mut y = act.top;
+    if x < mon.left + 4 {
+        x = (r.right - w).max(mon.left + 4);
+        y = act.bottom + 8;
+        if y + h > mon.bottom - 4 {
+            y = (r.top - h - 8).max(mon.top + 4);
+        }
+    }
+    RECT::new(x, y, x + w, y + h)
+}
+
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
 fn color_picker_rects(st: &OverlayState) -> Option<(RECT, Vec<RECT>)> {
@@ -490,9 +874,9 @@ fn color_picker_rects(st: &OverlayState) -> Option<(RECT, Vec<RECT>)> {
     let mon = active_monitor_bounds(st, r);
     let act = action_bar_rect(r, mon);
     let count = PALETTE.len() as i32;
-    let swatch = 22;
-    let gap = 6;
-    let pad = 8;
+    let swatch = 28;
+    let gap = 7;
+    let pad = 9;
     let w = pad * 2 + count * swatch + (count - 1) * gap;
     let h = pad * 2 + swatch;
 
@@ -500,9 +884,15 @@ fn color_picker_rects(st: &OverlayState) -> Option<(RECT, Vec<RECT>)> {
     if x + w > mon.right - 4 {
         x = (mon.right - w - 4).max(mon.left + 4);
     }
-    let mut y = act.bottom + 6;
+    let mut y = act.bottom + 8;
+    if text_bar_visible(st) {
+        let tb = text_bar_rect(r, mon);
+        if rects_overlap(RECT::new(x, y, x + w, y + h), tb) {
+            y = tb.bottom + 8;
+        }
+    }
     if y + h > mon.bottom - 4 {
-        y = (act.top - h - 6).max(mon.top + 4);
+        y = (act.top - h - 8).max(mon.top + 4);
     }
 
     let mut swatches = Vec::with_capacity(PALETTE.len());
@@ -537,13 +927,6 @@ fn queue_dirty_ui(st: &mut OverlayState) {
     st.dirty_pending = true;
 }
 
-fn loword_i32(lp: LPARAM) -> i32 {
-    (lp & 0xFFFF) as u16 as i16 as i32
-}
-fn hiword_i32(lp: LPARAM) -> i32 {
-    ((lp >> 16) & 0xFFFF) as u16 as i16 as i32
-}
-
 fn current_color(st: &OverlayState) -> u32 {
     st.custom_color
 }
@@ -557,24 +940,19 @@ fn compute_layout(st: &mut OverlayState) {
     }
 
     let mon = active_monitor_bounds(st, r);
-    let bs = 28; // compact Lightshot-style icon button
-    let gap = 2;
-    let pad = 4;
 
-    // Horizontal action bar below selection, right-aligned (Lightshot style: Copy, Save, Close)
     let act_items = [ButtonKind::Copy, ButtonKind::Save, ButtonKind::Close];
-    let act_bs = 30;
     let act = action_bar_rect(r, mon);
     for (i, kind) in act_items.iter().enumerate() {
-        let bx = act.left + pad + (i as i32) * (act_bs + gap);
-        let by = act.top + pad;
+        let bx = act.left + BAR_PAD + (i as i32) * (ACT_BTN_SIZE + ACT_BTN_GAP);
+        let by = act.top + BAR_PAD;
         st.buttons.push(ToolbarButton {
-            rect: RECT::new(bx, by, bx + act_bs, by + act_bs),
+            rect: RECT::new(bx, by, bx + ACT_BTN_SIZE, by + ACT_BTN_SIZE),
             kind: *kind,
+            group: BarGroup::Action,
         });
     }
 
-    // Vertical edit bar on the right of selection, bottom-aligned to selection bottom (Lightshot style)
     let edit_items = [
         ButtonKind::Tool(Tool::Pen),
         ButtonKind::Tool(Tool::Line),
@@ -585,11 +963,13 @@ fn compute_layout(st: &mut OverlayState) {
         ButtonKind::Color,
         ButtonKind::Undo,
     ];
-    let edit_w = bs + pad * 2;
-    let edit_h = pad * 2 + (edit_items.len() as i32) * bs + ((edit_items.len() as i32) - 1) * gap;
-    let mut edit_x = r.right + 6;
+    let edit_w = EDIT_BTN_SIZE + BAR_PAD * 2;
+    let edit_h = BAR_PAD * 2
+        + (edit_items.len() as i32) * EDIT_BTN_SIZE
+        + ((edit_items.len() as i32) - 1) * EDIT_BTN_GAP;
+    let mut edit_x = r.right + 8;
     if edit_x + edit_w > mon.right - 4 {
-        edit_x = (r.left - edit_w - 6).max(mon.left + 4);
+        edit_x = (r.left - edit_w - 8).max(mon.left + 4);
     }
     let mut edit_y = r.bottom - edit_h;
     if edit_y < mon.top + 4 {
@@ -599,11 +979,36 @@ fn compute_layout(st: &mut OverlayState) {
         edit_y = (mon.bottom - edit_h - 4).max(mon.top + 4);
     }
     for (i, kind) in edit_items.iter().enumerate() {
-        let bx = edit_x + pad;
-        let by = edit_y + pad + (i as i32) * (bs + gap);
+        let bx = edit_x + BAR_PAD;
+        let by = edit_y + BAR_PAD + (i as i32) * (EDIT_BTN_SIZE + EDIT_BTN_GAP);
         st.buttons.push(ToolbarButton {
-            rect: RECT::new(bx, by, bx + bs, by + bs),
+            rect: RECT::new(bx, by, bx + EDIT_BTN_SIZE, by + EDIT_BTN_SIZE),
             kind: *kind,
+            group: BarGroup::Edit,
+        });
+    }
+
+    if active_size_info(st).is_some() {
+        let tb = text_bar_rect(r, mon);
+        let gap = 3;
+        let x0 = tb.left + BAR_PAD;
+        let y0 = tb.top + BAR_PAD;
+        st.buttons.push(ToolbarButton {
+            rect: RECT::new(x0, y0, x0 + ACT_BTN_SIZE, y0 + ACT_BTN_SIZE),
+            kind: ButtonKind::TextDec,
+            group: BarGroup::Size,
+        });
+        let xr = x0 + ACT_BTN_SIZE + gap;
+        st.buttons.push(ToolbarButton {
+            rect: RECT::new(xr, y0, xr + SIZE_READOUT_W, y0 + ACT_BTN_SIZE),
+            kind: ButtonKind::TextReadout,
+            group: BarGroup::Size,
+        });
+        let xi = xr + SIZE_READOUT_W + gap;
+        st.buttons.push(ToolbarButton {
+            rect: RECT::new(xi, y0, xi + ACT_BTN_SIZE, y0 + ACT_BTN_SIZE),
+            kind: ButtonKind::TextInc,
+            group: BarGroup::Size,
         });
     }
 }
@@ -634,113 +1039,263 @@ fn cursor_for_mode(mode: DragMode) -> *const u16 {
         DragMode::ResizeNE | DragMode::ResizeSW => IDC_SIZENESW,
         DragMode::ResizeE | DragMode::ResizeW => IDC_SIZEWE,
         DragMode::ResizeN | DragMode::ResizeS => IDC_SIZENS,
-        DragMode::Moving => IDC_SIZEALL,
+        DragMode::Moving | DragMode::MovingText => IDC_SIZEALL,
         _ => IDC_CROSS,
     }
 }
 
-/// Commits and destroys the inline EDIT control while holding NO RefCell borrow
-/// during DestroyWindow / SetFocus / InvalidateRect.
-unsafe fn commit_text_edit_standalone() {
-    let info = STATE.with(|s| {
-        let mut borrow = s.try_borrow_mut().ok()?;
-        let st = borrow.as_mut()?;
-        if st.text_edit == 0 {
-            return None;
-        }
-        let edit = st.text_edit;
-        let hwnd = st.hwnd;
-        let pos = st.text_pos;
-        let color = current_color(st);
-        st.text_edit = 0;
-        Some((edit, hwnd, pos, color))
-    });
-    let Some((edit, hwnd, pos, color)) = info else { return };
+fn can_move_text(tool: Tool) -> bool {
+    matches!(tool, Tool::Select | Tool::Text)
+}
 
-    let len = GetWindowTextLengthW(edit);
-    let text = if len > 0 {
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(edit, buf.as_mut_ptr(), len + 1);
-        if copied > 0 {
-            Some(String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string())
-        } else {
-            None
-        }
-    } else {
-        None
+fn point_in_box(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
+    x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+}
+
+fn clamp_text_pos(pos: (f32, f32), box_size: (f32, f32), vw: i32, vh: i32) -> (f32, f32) {
+    let max_x = ((vw as f32) - box_size.0).max(0.0);
+    let max_y = ((vh as f32) - box_size.1).max(0.0);
+    (pos.0.clamp(0.0, max_x), pos.1.clamp(0.0, max_y))
+}
+
+fn move_text_annotation(
+    annotations: &mut [Annotation],
+    idx: usize,
+    origin: (f32, f32),
+    box_size: (f32, f32),
+    delta: (f32, f32),
+    bounds: (i32, i32),
+) -> bool {
+    let Some(Annotation::Text { pos, .. }) = annotations.get_mut(idx) else {
+        return false;
     };
+    let next = clamp_text_pos((origin.0 + delta.0, origin.1 + delta.1), box_size, bounds.0, bounds.1);
+    if *pos == next {
+        return false;
+    }
+    *pos = next;
+    true
+}
 
-    DestroyWindow(edit);
-    let dirty = STATE.with(|s| {
-        let Ok(mut borrow) = s.try_borrow_mut() else { return None };
-        let st = borrow.as_mut()?;
-        if let Some(t) = text.filter(|t| !t.is_empty()) {
-            st.annotations.push(Annotation::Text {
-                pos,
-                text: t,
-                color,
-                size: 20.0,
-            });
-            st.ann_anim.push(0.0);
+unsafe fn hit_test_text(st: &OverlayState, x: i32, y: i32) -> Option<(usize, (f32, f32, f32, f32))> {
+    if !can_move_text(st.tool) {
+        return None;
+    }
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    let mut tried_g = false;
+    let mut hit = None;
+    for (i, ann) in st.annotations.iter().enumerate().rev() {
+        let Annotation::Text { pos, text, size, .. } = ann else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
         }
-        queue_dirty_ui(st);
-        st.dirty_pending = false;
-        st.dirty_rect.take()
-    });
-    SetFocus(hwnd);
-    if let Some(r) = dirty {
-        InvalidateRect(hwnd, &r, 0);
-        UpdateWindow(hwnd);
-    } else {
-        InvalidateRect(hwnd, ptr::null(), 0);
+        let coarse = estimate_text_pill_bounds(*pos, text, *size, false);
+        if !coarse.contains(x, y) {
+            continue;
+        }
+        if !tried_g {
+            tried_g = true;
+            if st.bb_dc != 0 && GdipCreateFromHDC(st.bb_dc, &mut g) == 0 && !g.is_null() {
+                GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
+            } else {
+                g = ptr::null_mut();
+            }
+        }
+        let rect = if !g.is_null() {
+            measure_text_pill_rect(g, *pos, text, *size)
+        } else {
+            (
+                pos.0,
+                pos.1,
+                (coarse.right - coarse.left - 34).max(1) as f32,
+                (coarse.bottom - coarse.top - 36).max(1) as f32,
+            )
+        };
+        if point_in_box(x as f32, y as f32, rect) {
+            hit = Some((i, rect));
+            break;
+        }
+    }
+    if !g.is_null() {
+        GdipDeleteGraphics(g);
+    }
+    hit
+}
+
+fn begin_text_drag(st: &mut OverlayState, idx: usize, box_size: (f32, f32), x: i32, y: i32) -> bool {
+    let Some(Annotation::Text { pos, .. }) = st.annotations.get(idx) else {
+        return false;
+    };
+    let origin = *pos;
+    clear_tooltip(st);
+    st.drag = DragMode::MovingText;
+    st.drag_text_idx = Some(idx);
+    st.drag_text_origin = origin;
+    st.drag_text_size = box_size;
+    st.drag_start = (x, y);
+    st.hover_text = Some(idx);
+    queue_dirty_ui(st);
+    true
+}
+
+unsafe fn refresh_hover_text_at_cursor(st: &mut OverlayState) {
+    if st.text_active || st.drag != DragMode::None || !can_move_text(st.tool) {
+        st.hover_text = None;
+        return;
+    }
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt) == 0 {
+        st.hover_text = None;
+        return;
+    }
+    let x = pt.x - st.capture.vx;
+    let y = pt.y - st.capture.vy;
+    let over_btn = st.buttons.iter().any(|b| b.kind != ButtonKind::TextReadout && b.rect.contains(x, y));
+    let over_cp = st.color_picker_open
+        && color_picker_rects(st).map(|(cp, _)| cp.contains(x, y)).unwrap_or(false);
+    if over_btn || over_cp {
+        st.hover_text = None;
+        return;
+    }
+    st.hover_text = hit_test_text(st, x, y).map(|(i, _)| i);
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 {
+        i -= 1;
+        if s.is_char_boundary(i) {
+            return i;
+        }
+    }
+    0
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    if i >= s.len() {
+        return s.len();
+    }
+    i += 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn start_text_edit(st: &mut OverlayState, x: i32, y: i32) {
+    commit_text_edit(st);
+    st.hover_text = None;
+    st.text_active = true;
+    st.text_pos = (x as f32, y as f32);
+    st.text_buf.clear();
+    st.text_cursor = 0;
+    st.text_blink = 0.0;
+    st.pending_surrogate = None;
+    queue_dirty_ui(st);
+}
+
+fn commit_text_edit(st: &mut OverlayState) {
+    if !st.text_active {
+        return;
+    }
+    st.text_active = false;
+    st.pending_surrogate = None;
+    let text = st.text_buf.trim_end_matches('\n').trim().to_string();
+    st.text_buf.clear();
+    st.text_cursor = 0;
+    if !text.is_empty() {
+        st.annotations.push(Annotation::Text {
+            pos: st.text_pos,
+            text,
+            color: current_color(st),
+            size: st.text_size as f32,
+        });
+        st.ann_anim.push(0.0);
+    }
+    st.hover_text = None;
+    queue_dirty_ui(st);
+}
+
+fn cancel_text_edit(st: &mut OverlayState) {
+    if !st.text_active {
+        return;
+    }
+    st.text_active = false;
+    st.pending_surrogate = None;
+    st.text_buf.clear();
+    st.text_cursor = 0;
+    queue_dirty_ui(st);
+}
+
+fn adjust_active_size(st: &mut OverlayState, dir: i32) {
+    if dir == 0 {
+        return;
+    }
+    if st.text_active || st.tool == Tool::Text {
+        let next = (st.text_size as i32 + dir * TEXT_SIZE_STEP)
+            .clamp(MIN_TEXT_SIZE as i32, MAX_TEXT_SIZE as i32) as u32;
+        if next != st.text_size {
+            st.text_size = next;
+            st.text_blink = 0.0;
+            (st.on_text_size_changed)(next);
+            queue_dirty_ui(st);
+        }
+    } else if st.tool == Tool::Marker {
+        let next = (st.marker_size as i32 + dir * MARKER_SIZE_STEP)
+            .clamp(MIN_MARKER_SIZE as i32, MAX_MARKER_SIZE as i32) as u32;
+        if next != st.marker_size {
+            st.marker_size = next;
+            (st.on_marker_size_changed)(next);
+            queue_dirty_ui(st);
+        }
+    } else if matches!(st.tool, Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect) {
+        let next = (st.stroke_size as i32 + dir * STROKE_SIZE_STEP)
+            .clamp(MIN_STROKE_SIZE as i32, MAX_STROKE_SIZE as i32) as u32;
+        if next != st.stroke_size {
+            st.stroke_size = next;
+            (st.on_stroke_size_changed)(next);
+            queue_dirty_ui(st);
+        }
     }
 }
 
-/// Spawns the inline EDIT control while holding NO RefCell borrow during
-/// CreateWindowExW / SendMessageW / SetFocus.
-unsafe fn spawn_text_edit_standalone(x: i32, y: i32) {
-    commit_text_edit_standalone();
-    let target = STATE.with(|s| {
-        let mut borrow = s.try_borrow_mut().ok()?;
-        let st = borrow.as_mut()?;
-        st.text_pos = (x as f32, y as f32);
-        Some((st.hwnd, st.text_font))
-    });
-    let Some((hwnd, text_font)) = target else { return };
-
-    let cls = wide("EDIT");
-    let empty = wide("");
-    let edit = CreateWindowExW(
-        0,
-        cls.as_ptr(),
-        empty.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL | ES_WANTRETURN,
-        x,
-        y,
-        220,
-        30,
-        hwnd,
-        ID_TEXT_EDIT,
-        GetModuleHandleW(ptr::null()),
-        ptr::null_mut(),
-    );
-    if edit != 0 {
-        STATE.with(|s| {
-            if let Ok(mut borrow) = s.try_borrow_mut() {
-                if let Some(st) = borrow.as_mut() {
-                    st.text_edit = edit;
-                }
-            }
-        });
-        if text_font != 0 {
-            SendMessageW(edit, WM_SETFONT, text_font as WPARAM, 1);
-        }
-        SetFocus(edit);
+unsafe fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    if OpenClipboard(hwnd) == 0 {
+        return None;
     }
+    let mut out = None;
+    let hmem = GetClipboardData(CF_UNICODETEXT);
+    if hmem != 0 {
+        let p = GlobalLock(hmem) as *const u16;
+        if !p.is_null() {
+            let max_u16 = GlobalSize(hmem) / 2;
+            let mut len = 0usize;
+            while len < max_u16 && *p.add(len) != 0 {
+                len += 1;
+            }
+            let raw = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            let clean = raw.replace("\r\n", "\n").replace('\r', "\n");
+            if !clean.is_empty() {
+                out = Some(clean);
+            }
+            GlobalUnlock(hmem);
+        }
+    }
+    CloseClipboard();
+    out
 }
 
 unsafe fn do_copy() {
-    commit_text_edit_standalone();
+    STATE.with(|s| {
+        if let Ok(mut borrow) = s.try_borrow_mut() {
+            if let Some(st) = borrow.as_mut() {
+                commit_text_edit(st);
+            }
+        }
+    });
     let payload = STATE.with(|s| {
         let mut borrow = s.try_borrow_mut().ok()?;
         let st = borrow.as_mut()?;
@@ -784,7 +1339,13 @@ unsafe fn do_copy() {
 }
 
 unsafe fn do_save() {
-    commit_text_edit_standalone();
+    STATE.with(|s| {
+        if let Ok(mut borrow) = s.try_borrow_mut() {
+            if let Some(st) = borrow.as_mut() {
+                commit_text_edit(st);
+            }
+        }
+    });
     let payload = STATE.with(|s| {
         let mut borrow = s.try_borrow_mut().ok()?;
         let st = borrow.as_mut()?;
@@ -793,10 +1354,10 @@ unsafe fn do_save() {
             return None;
         }
         let composed = st.capture.compose_region(r, &st.annotations);
-        Some((st.hwnd, st.on_notify, st.on_selection_saved, st.save_format, st.save_dir.clone(), r, composed))
+        Some((st.on_notify, st.on_selection_saved, st.save_format, st.save_dir.clone(), r, composed))
     });
 
-    let Some((hwnd, notify, on_sel_saved, save_format, save_dir, sel_rect, composed)) = payload else { return };
+    let Some((notify, on_sel_saved, save_format, save_dir, sel_rect, composed)) = payload else { return };
     let (bgra, w, h) = match composed {
         Ok(v) => v,
         Err(e) => {
@@ -805,14 +1366,16 @@ unsafe fn do_save() {
         }
     };
 
-    let _ = hwnd;
     let dir = if save_dir.is_empty() {
         crate::config::default_save_dir()
     } else {
         save_dir
     };
     if !dir.is_empty() {
-        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            notify("Cishoot error".into(), format!("Could not create save folder: {}", e), NIIF_ERROR);
+            return;
+        }
     }
     let filename = crate::config::next_screenshot_name(&dir, save_format.ext());
     let full_path = if dir.is_empty() {
@@ -835,42 +1398,6 @@ unsafe fn do_save() {
     }
 }
 
-unsafe fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
-    let mut path: *mut GpPath = ptr::null_mut();
-    if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
-        return ptr::null_mut();
-    }
-    let d = (r * 2.0).min(w).min(h);
-    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
-    path
-}
-
-unsafe fn fill_round(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
-    let p = round_rect_path(x, y, w, h, r);
-    if p.is_null() { return; }
-    let mut br: *mut GpBrush = ptr::null_mut();
-    if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
-        GdipFillPath(g, br, p);
-        GdipDeleteBrush(br);
-    }
-    GdipDeletePath(p);
-}
-
-unsafe fn stroke_round(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, width: f32) {
-    let p = round_rect_path(x, y, w, h, r);
-    if p.is_null() { return; }
-    let mut pen: *mut GpPen = ptr::null_mut();
-    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipDrawPath(g, pen, p);
-        GdipDeletePen(pen);
-    }
-    GdipDeletePath(p);
-}
-
 unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
     let vw = st.capture.width;
     let vh = st.capture.height;
@@ -883,11 +1410,9 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
     let dc = st.bb_dc;
     let src_dc = st.src_dc;
 
-    // 1. Copy only dirty region of dimmed desktop
     SelectObject(src_dc, st.capture.hbmp_dim);
     BitBlt(dc, clip.left, clip.top, cw, ch, src_dc, clip.left, clip.top, SRCCOPY);
 
-    // 2. If selection intersects dirty region, punch out crisp un-dimmed pixels
     if let Some(sel_raw) = st.sel {
         let r = sel_raw.normalized();
         let il = r.left.max(clip.left);
@@ -900,18 +1425,15 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
         }
     }
 
-    // 3. Recompute toolbar layout and save bounds for next dirty-rect pass
     compute_layout(st);
     st.prev_ui_rect = ui_bounds(st);
 
-    // 4. GDI+ layer clipped to dirty region
     let mut g: *mut GpGraphics = ptr::null_mut();
     if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
         GdipSetClipRectI(g, clip.left, clip.top, cw, ch, COMBINE_MODE_REPLACE);
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
 
-        // Existing annotations (with smooth pop-in halo animation on newly committed items)
         render_annotations(g, &st.annotations, 0.0, 0.0);
         for (i, ann) in st.annotations.iter().enumerate() {
             let p = st.ann_anim.get(i).copied().unwrap_or(1.0);
@@ -919,9 +1441,46 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                 draw_annotation_pulse(g, ann, p);
             }
         }
-        if let Some(ref active) = st.active_ann {
+        let frame_text_idx = if st.drag == DragMode::MovingText {
+            st.drag_text_idx
+        } else if st.drag == DragMode::None && !st.text_active && can_move_text(st.tool) {
+            st.hover_text
+        } else {
+            None
+        };
+        if let Some(idx) = frame_text_idx {
+            if let Some(Annotation::Text { pos, text, size, .. }) = st.annotations.get(idx) {
+                if !text.is_empty() {
+                    let (bx, by, bw, bh) = measure_text_pill_rect(g, *pos, text, *size);
+                    let (_, _, radius, _) = text_pill_padding(*size);
+                    let (wcol, dcol, sw) = if st.drag == DragMode::MovingText {
+                        (0xD8_FFFFFF, 0xDD_111115, 1.5)
+                    } else {
+                        (0x90_FFFFFF, 0xA0_111115, 1.25)
+                    };
+                    let frame_rc = RectF::new(bx, by, bw, bh);
+                    stroke_round_dashed(g, frame_rc, radius, wcol, sw, 0.0);
+                    stroke_round_dashed(g, frame_rc, radius, dcol, sw, 3.0);
+                }
+            }
+        }
+        if let Some(active) = &st.active_ann {
             draw_annotation_preview_glow(g, active);
             render_annotations(g, std::slice::from_ref(active), 0.0, 0.0);
+        }
+        if st.text_active {
+            let show_caret = (st.text_blink % 1.0) < 0.55;
+            draw_text_pill(
+                g,
+                st.text_pos,
+                &st.text_buf,
+                current_color(st),
+                st.text_size as f32,
+                Some(TextEdit {
+                    cursor_byte: Some(st.text_cursor),
+                    show_caret,
+                }),
+            );
         }
 
         if let Some(sel_raw) = st.sel {
@@ -963,23 +1522,38 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
                 if !hbrush.is_null() { GdipDeleteBrush(hbrush); }
                 if !hpen.is_null() { GdipDeletePen(hpen); }
 
-                // Dimension pill above top-left corner (Lightshot style: "446x310")
+                // Dimension pill above top-left corner ("446x310")
                 let badge = format!("{}x{}", r.width(), r.height());
-                let badge_w = ((badge.len() as f32) * 7.5 + 16.0).max(58.0);
-                let badge_h = 20.0f32;
+                let badge_w = ((badge.len() as f32) * 8.6 + 18.0).max(68.0);
+                let badge_h = 24.0f32;
                 let bx = (r.left as f32).clamp(4.0, (vw as f32) - badge_w - 4.0);
-                let mut by = (r.top as f32) - badge_h - 6.0;
+                let mut by = (r.top as f32) - badge_h - 8.0;
                 if by < 4.0 {
-                    by = (r.top as f32) + 6.0;
+                    by = (r.top as f32) + 8.0;
                 }
                 let pill_a = ((0.90 * st.ui_reveal.max(0.55)) * 255.0).round().clamp(0.0, 255.0) as u32;
-                fill_round(g, bx, by, badge_w, badge_h, 4.0, (pill_a << 24) | 0x00_141414);
-                draw_pill_cached(g, st, bx, by, badge_w, badge_h, &badge, 0xFF_FFFFFF);
+                fill_round(g, bx, by, badge_w, badge_h, 5.0, (pill_a << 24) | 0x00_141414);
+                draw_pill_cached(g, st, RectF::new(bx, by, badge_w, badge_h), &badge, 0xFF_FFFFFF);
             }
         }
 
-        // Draw Lightshot-style toolbars with smooth reveal & hover animations
         draw_toolbars(g, st);
+
+        if let Some(spec) = st.tooltip_spec {
+            if st.tooltip_anim > 0.01 {
+                let ta = ease_out_cubic(st.tooltip_anim) * ease_out_cubic(st.ui_reveal).max(0.15);
+                let slide = ((1.0 - ease_out_cubic(st.tooltip_anim)) * 4.0).round() as i32;
+                let r = st.tooltip_rect;
+                draw_tooltip_pill(
+                    g,
+                    TooltipFonts { label: st.tooltip_font, key: st.tooltip_key_font, fmt: st.tooltip_fmt },
+                    RECT::new(r.left, r.top + slide, r.right, r.bottom + slide),
+                    spec,
+                    ta,
+                    TextRenderingHintAntiAliasGridFit,
+                );
+            }
+        }
 
         GdipResetClip(g);
         GdipDeleteGraphics(g);
@@ -993,10 +1567,7 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
 unsafe fn draw_pill_cached(
     g: *mut GpGraphics,
     st: &OverlayState,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rc: RectF,
     label: &str,
     fg: u32,
 ) {
@@ -1006,9 +1577,122 @@ unsafe fn draw_pill_cached(
     let mut fbr: *mut GpBrush = ptr::null_mut();
     if GdipCreateSolidFill(fg, &mut fbr) == 0 && !fbr.is_null() {
         let wl: Vec<u16> = label.encode_utf16().collect();
-        let rc = RectF { x, y, width: w, height: h };
         GdipDrawString(g, wl.as_ptr(), wl.len() as i32, st.pill_font, &rc, st.pill_fmt, fbr);
         GdipDeleteBrush(fbr);
+    }
+}
+
+fn color_luminance(argb: u32) -> f32 {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+pub(crate) unsafe fn draw_tooltip_pill(
+    g: *mut GpGraphics,
+    fonts: TooltipFonts,
+    bounds: RECT,
+    spec: TooltipSpec,
+    alpha: f32,
+    hint: i32,
+) {
+    let TooltipFonts { label: label_font, key: key_font, fmt } = fonts;
+    let x = bounds.left;
+    let y = bounds.top;
+    let w = bounds.width();
+    let h = bounds.height();
+    if label_font.is_null() || fmt.is_null() || alpha <= 0.01 {
+        return;
+    }
+    let xf = x as f32;
+    let yf = y as f32;
+    let wf = w as f32;
+    let hf = h as f32;
+
+    fill_round(g, xf - 2.0, yf + 5.0, wf + 4.0, hf + 1.0, TT_RADIUS + 2.0, with_alpha(0x00_000000, 0.06 * alpha));
+    fill_round(g, xf - 1.0, yf + 3.0, wf + 2.0, hf, TT_RADIUS + 1.0, with_alpha(0x00_000000, 0.12 * alpha));
+    fill_round(g, xf, yf + 1.0, wf, hf, TT_RADIUS, with_alpha(0x00_000000, 0.16 * alpha));
+
+    fill_round(g, xf, yf, wf, hf, TT_RADIUS, with_alpha(0x00_16161B, 0.98 * alpha));
+    stroke_round(g, RectF::new(xf, yf, wf, hf), TT_RADIUS, with_alpha(0x00_3E3E4A, 0.95 * alpha), 1.0);
+    let mut sheen_pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(with_alpha(0x00_FFFFFF, 0.11 * alpha), 1.0, UnitPixel, &mut sheen_pen) == 0
+        && !sheen_pen.is_null()
+    {
+        GdipDrawLine(g, sheen_pen, xf + TT_RADIUS, yf + 1.0, xf + wf - TT_RADIUS, yf + 1.0);
+        GdipDeletePen(sheen_pen);
+    }
+
+    let mut cur_x = x + TT_PAD_X;
+
+    if let Some(swatch) = spec.swatch {
+        let sy = y + (h - TT_SWATCH_SIZE) / 2;
+        let sw_rc = RectF::new(cur_x as f32, sy as f32, TT_SWATCH_SIZE as f32, TT_SWATCH_SIZE as f32);
+        fill_round(g, sw_rc.x, sw_rc.y, sw_rc.width, sw_rc.height, 5.0, with_alpha(swatch, alpha));
+        let bcol = if color_luminance(swatch) > 180.0 {
+            with_alpha(0x00_52525B, 0.85 * alpha)
+        } else {
+            with_alpha(0x00_FFFFFF, 0.28 * alpha)
+        };
+        stroke_round(g, sw_rc, 5.0, bcol, 1.0);
+        cur_x += TT_SWATCH_SIZE + TT_SWATCH_GAP;
+    }
+
+    GdipSetTextRenderingHint(g, hint);
+    let lw = measure_str_w(g, label_font, fmt, spec.label, hint) + 2;
+    let mut lbr: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(with_alpha(0x00_FAFAFA, alpha), &mut lbr) == 0 && !lbr.is_null() {
+        let wl: Vec<u16> = spec.label.encode_utf16().collect();
+        let rc = RectF::new(cur_x as f32, y as f32, lw as f32, h as f32);
+        GdipDrawString(g, wl.as_ptr(), wl.len() as i32, label_font, &rc, fmt, lbr);
+        GdipDeleteBrush(lbr);
+    }
+    cur_x += lw;
+
+    if !spec.keys.is_empty() && !key_font.is_null() {
+        cur_x += TT_GAP_KEYS;
+        let ky = y + (h - TT_KEY_H) / 2;
+        let mut kbr: *mut GpBrush = ptr::null_mut();
+        let _ = GdipCreateSolidFill(with_alpha(0x00_ECECF1, alpha), &mut kbr);
+        for (i, k) in spec.keys.iter().enumerate() {
+            if i > 0 {
+                cur_x += TT_KEY_GAP;
+            }
+            let kw = (measure_str_w(g, key_font, fmt, k, hint) + TT_KEY_PAD_X * 2).max(TT_KEY_MIN_W);
+            let k_rc = RectF::new(cur_x as f32, ky as f32, kw as f32, TT_KEY_H as f32);
+            fill_round(g, k_rc.x, k_rc.y + 1.0, k_rc.width, k_rc.height, TT_KEY_RADIUS, with_alpha(0x00_0A0A0D, 0.72 * alpha));
+            fill_round(g, k_rc.x, k_rc.y, k_rc.width, k_rc.height, TT_KEY_RADIUS, with_alpha(0x00_272731, 0.99 * alpha));
+            stroke_round(g, k_rc, TT_KEY_RADIUS, with_alpha(0x00_4B4B5A, 0.95 * alpha), 1.0);
+            let mut ksheen: *mut GpPen = ptr::null_mut();
+            if GdipCreatePen1(with_alpha(0x00_FFFFFF, 0.09 * alpha), 1.0, UnitPixel, &mut ksheen) == 0
+                && !ksheen.is_null()
+            {
+                GdipDrawLine(
+                    g,
+                    ksheen,
+                    (cur_x + 5) as f32,
+                    (ky + 1) as f32,
+                    (cur_x + kw - 5) as f32,
+                    (ky + 1) as f32,
+                );
+                GdipDeletePen(ksheen);
+            }
+            if !kbr.is_null() {
+                let wk: Vec<u16> = k.encode_utf16().collect();
+                let krc = RectF {
+                    x: cur_x as f32,
+                    y: ky as f32,
+                    width: kw as f32,
+                    height: TT_KEY_H as f32,
+                };
+                GdipDrawString(g, wk.as_ptr(), wk.len() as i32, key_font, &krc, fmt, kbr);
+            }
+            cur_x += kw;
+        }
+        if !kbr.is_null() {
+            GdipDeleteBrush(kbr);
+        }
     }
 }
 
@@ -1022,29 +1706,19 @@ fn with_alpha(color: u32, a: f32) -> u32 {
     (alpha << 24) | (color & 0x00FF_FFFF)
 }
 
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
-}
-
-fn lerp_color(c0: u32, c1: u32, t: f32) -> u32 {
-    let a = lerp_u8((c0 >> 24) as u8, (c1 >> 24) as u8, t);
-    let r = lerp_u8((c0 >> 16) as u8, (c1 >> 16) as u8, t);
-    let g = lerp_u8((c0 >> 8) as u8, (c1 >> 8) as u8, t);
-    let b = lerp_u8(c0 as u8, c1 as u8, t);
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-/// Subtle live glow while actively dragging an Arrow, Line, or Rect for crisp visual feedback.
+/// Subtle live glow while actively dragging an Arrow, Line, or Rect.
 unsafe fn draw_annotation_preview_glow(g: *mut GpGraphics, ann: &Annotation) {
     match ann {
         Annotation::Arrow { start, end, color, width } => {
             let mut pen: *mut GpPen = ptr::null_mut();
-            let glow = with_alpha(*color, 0.28);
-            if GdipCreatePen1(glow, *width + 5.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            let glow = with_alpha(*color, 0.24);
+            let gw = *width + 5.0;
+            if GdipCreatePen1(glow, gw, UnitPixel, &mut pen) == 0 && !pen.is_null() {
                 GdipSetPenStartCap(pen, LineCapRound);
                 let mut cap: *mut GpAdjustableArrowCap = ptr::null_mut();
-                let cap_size = (*width * 2.1).max(6.5);
-                if GdipCreateAdjustableArrowCap(cap_size, cap_size * 0.80, 1, &mut cap) == 0 && !cap.is_null() {
+                let base_len = (4.2 - *width * 0.05).clamp(3.0, 4.4);
+                let cap_len = (base_len * (*width / gw)).max(2.2);
+                if GdipCreateAdjustableArrowCap(cap_len, cap_len * 0.82, 1, &mut cap) == 0 && !cap.is_null() {
                     GdipSetPenCustomEndCap(pen, cap);
                     GdipDeleteCustomLineCap(cap);
                 }
@@ -1092,11 +1766,13 @@ unsafe fn draw_annotation_pulse(g: *mut GpGraphics, ann: &Annotation, progress: 
     match ann {
         Annotation::Arrow { start, end, color, width } => {
             let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(with_alpha(*color, fade), *width + expand, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            let pw = *width + expand;
+            if GdipCreatePen1(with_alpha(*color, fade), pw, UnitPixel, &mut pen) == 0 && !pen.is_null() {
                 GdipSetPenStartCap(pen, LineCapRound);
                 let mut cap: *mut GpAdjustableArrowCap = ptr::null_mut();
-                let cap_size = (*width * 1.9 + expand * 0.4).max(6.0);
-                if GdipCreateAdjustableArrowCap(cap_size, cap_size * 0.78, 1, &mut cap) == 0 && !cap.is_null() {
+                let base_len = (4.2 - *width * 0.05).clamp(3.0, 4.4);
+                let cap_len = (base_len * (*width / pw) + 0.25).max(2.2);
+                if GdipCreateAdjustableArrowCap(cap_len, cap_len * 0.80, 1, &mut cap) == 0 && !cap.is_null() {
                     GdipSetPenCustomEndCap(pen, cap);
                     GdipDeleteCustomLineCap(cap);
                 }
@@ -1138,13 +1814,14 @@ unsafe fn draw_annotation_pulse(g: *mut GpGraphics, ann: &Annotation, progress: 
                 }
             }
         }
-        Annotation::Text { pos, color, size, .. } => {
-            let r = 8.0 + expand * 2.2;
-            let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(with_alpha(*color, fade), 2.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-                GdipDrawEllipse(g, pen, pos.0 - r * 0.5, pos.1 + size * 0.5 - r * 0.5, r, r);
-                GdipDeletePen(pen);
-            }
+        Annotation::Text { pos, text, color, size } => {
+            let b = estimate_text_pill_bounds(*pos, text, *size, false);
+            let bx = (b.left + 16) as f32 - expand * 0.4;
+            let by = (b.top + 16) as f32 - expand * 0.4;
+            let bw = (b.right - b.left - 34).max(16) as f32 + expand * 0.8;
+            let bh = (b.bottom - b.top - 36).max(16) as f32 + expand * 0.8;
+            let rad = (*size * 0.34).round().clamp(8.0, 18.0) + expand * 0.3;
+            stroke_round(g, RectF::new(bx, by, bw, bh), rad, with_alpha(*color, fade * 0.85), 2.0);
         }
     }
 }
@@ -1152,17 +1829,15 @@ unsafe fn draw_annotation_pulse(g: *mut GpGraphics, ann: &Annotation, progress: 
 unsafe fn draw_icon(
     g: *mut GpGraphics,
     kind: ButtonKind,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rc: RectF,
     color: u32,
     sel_color: u32,
 ) {
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
+    let cx = rc.x + rc.width * 0.5;
+    let cy = rc.y + rc.height * 0.5;
+    let s = (rc.width.min(rc.height) / 28.0).clamp(1.0, 1.5);
     let mut pen: *mut GpPen = ptr::null_mut();
-    let _ = GdipCreatePen1(color, 1.7, UnitPixel, &mut pen);
+    let _ = GdipCreatePen1(color, (1.65 * s).clamp(1.7, 2.3), UnitPixel, &mut pen);
     if !pen.is_null() {
         GdipSetPenStartCap(pen, LineCapRound);
         GdipSetPenEndCap(pen, LineCapRound);
@@ -1172,91 +1847,94 @@ unsafe fn draw_icon(
     match kind {
         ButtonKind::Tool(Tool::Pen) => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 5.5, cy + 5.5, cx + 4.5, cy - 4.5);
-                GdipDrawLine(g, pen, cx - 2.5, cy + 6.5, cx + 6.5, cy - 2.5);
-                GdipDrawLine(g, pen, cx + 4.5, cy - 4.5, cx + 6.5, cy - 2.5);
-                GdipDrawLine(g, pen, cx - 5.5, cy + 5.5, cx - 6.5, cy + 7.0);
-                GdipDrawLine(g, pen, cx - 6.5, cy + 7.0, cx - 2.5, cy + 6.5);
+                GdipDrawLine(g, pen, cx - 5.5 * s, cy + 5.5 * s, cx + 4.5 * s, cy - 4.5 * s);
+                GdipDrawLine(g, pen, cx - 2.5 * s, cy + 6.5 * s, cx + 6.5 * s, cy - 2.5 * s);
+                GdipDrawLine(g, pen, cx + 4.5 * s, cy - 4.5 * s, cx + 6.5 * s, cy - 2.5 * s);
+                GdipDrawLine(g, pen, cx - 5.5 * s, cy + 5.5 * s, cx - 6.5 * s, cy + 7.0 * s);
+                GdipDrawLine(g, pen, cx - 6.5 * s, cy + 7.0 * s, cx - 2.5 * s, cy + 6.5 * s);
             }
         }
         ButtonKind::Tool(Tool::Line) => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 6.0, cy + 6.0, cx + 6.0, cy - 6.0);
+                GdipDrawLine(g, pen, cx - 6.0 * s, cy + 6.0 * s, cx + 6.0 * s, cy - 6.0 * s);
             }
         }
         ButtonKind::Tool(Tool::Arrow) => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 6.0, cy + 6.0, cx + 5.5, cy - 5.5);
-                GdipDrawLine(g, pen, cx + 0.5, cy - 5.5, cx + 5.5, cy - 5.5);
-                GdipDrawLine(g, pen, cx + 5.5, cy - 5.5, cx + 5.5, cy - 0.5);
+                GdipDrawLine(g, pen, cx - 6.0 * s, cy + 6.0 * s, cx + 5.5 * s, cy - 5.5 * s);
+                GdipDrawLine(g, pen, cx + 0.5 * s, cy - 5.5 * s, cx + 5.5 * s, cy - 5.5 * s);
+                GdipDrawLine(g, pen, cx + 5.5 * s, cy - 5.5 * s, cx + 5.5 * s, cy - 0.5 * s);
             }
         }
         ButtonKind::Tool(Tool::Rect) => {
             if !pen.is_null() {
-                GdipDrawRectangle(g, pen, cx - 6.0, cy - 5.0, 12.0, 10.0);
+                GdipDrawRectangle(g, pen, cx - 6.0 * s, cy - 5.0 * s, 12.0 * s, 10.0 * s);
             }
         }
         ButtonKind::Tool(Tool::Marker) => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 3.5, cy + 4.0, cx + 3.5, cy - 6.0);
-                GdipDrawLine(g, pen, cx + 1.0, cy + 5.5, cx + 7.0, cy - 3.0);
-                GdipDrawLine(g, pen, cx + 3.5, cy - 6.0, cx + 7.0, cy - 3.0);
-                GdipDrawLine(g, pen, cx - 3.5, cy + 4.0, cx + 1.0, cy + 5.5);
-                GdipDrawLine(g, pen, cx - 7.0, cy + 6.5, cx + 0.0, cy + 6.5);
+                GdipDrawLine(g, pen, cx - 3.5 * s, cy + 4.0 * s, cx + 3.5 * s, cy - 6.0 * s);
+                GdipDrawLine(g, pen, cx + 1.0 * s, cy + 5.5 * s, cx + 7.0 * s, cy - 3.0 * s);
+                GdipDrawLine(g, pen, cx + 3.5 * s, cy - 6.0 * s, cx + 7.0 * s, cy - 3.0 * s);
+                GdipDrawLine(g, pen, cx - 3.5 * s, cy + 4.0 * s, cx + 1.0 * s, cy + 5.5 * s);
+                GdipDrawLine(g, pen, cx - 7.0 * s, cy + 6.5 * s, cx, cy + 6.5 * s);
             }
         }
         ButtonKind::Tool(Tool::Text) => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 5.5, cy - 5.5, cx + 5.5, cy - 5.5);
-                GdipDrawLine(g, pen, cx - 5.5, cy - 5.5, cx - 5.5, cy - 3.5);
-                GdipDrawLine(g, pen, cx + 5.5, cy - 5.5, cx + 5.5, cy - 3.5);
-                GdipDrawLine(g, pen, cx, cy - 5.5, cx, cy + 6.0);
-                GdipDrawLine(g, pen, cx - 2.5, cy + 6.0, cx + 2.5, cy + 6.0);
+                GdipDrawLine(g, pen, cx - 5.5 * s, cy - 5.5 * s, cx + 5.5 * s, cy - 5.5 * s);
+                GdipDrawLine(g, pen, cx - 5.5 * s, cy - 5.5 * s, cx - 5.5 * s, cy - 3.5 * s);
+                GdipDrawLine(g, pen, cx + 5.5 * s, cy - 5.5 * s, cx + 5.5 * s, cy - 3.5 * s);
+                GdipDrawLine(g, pen, cx, cy - 5.5 * s, cx, cy + 6.0 * s);
+                GdipDrawLine(g, pen, cx - 2.5 * s, cy + 6.0 * s, cx + 2.5 * s, cy + 6.0 * s);
             }
         }
         ButtonKind::Color => {
-            let sw = 16.0;
+            let sw = (15.5 * s).round();
             let sx = cx - sw * 0.5;
             let sy = cy - sw * 0.5;
-            let mut cbr: *mut GpBrush = ptr::null_mut();
-            if GdipCreateSolidFill(sel_color, &mut cbr) == 0 && !cbr.is_null() {
-                GdipFillRectangle(g, cbr, sx, sy, sw, sw);
-                GdipDeleteBrush(cbr);
-            }
-            let mut cpen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(0xFF_333333, 1.0, UnitPixel, &mut cpen) == 0 && !cpen.is_null() {
-                GdipDrawRectangle(g, cpen, sx, sy, sw, sw);
-                GdipDeletePen(cpen);
-            }
+            fill_round(g, sx, sy, sw, sw, 4.5, sel_color);
+            stroke_round(g, RectF::new(sx, sy, sw, sw), 4.5, 0xFF_333333, 1.2);
         }
         ButtonKind::Undo => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx + 5.0, cy + 4.0, cx + 5.0, cy - 1.0);
-                GdipDrawLine(g, pen, cx + 5.0, cy - 1.0, cx - 4.5, cy - 1.0);
-                GdipDrawLine(g, pen, cx - 4.5, cy - 1.0, cx - 1.0, cy - 4.5);
-                GdipDrawLine(g, pen, cx - 4.5, cy - 1.0, cx - 1.0, cy + 2.5);
+                GdipDrawLine(g, pen, cx + 5.0 * s, cy + 4.0 * s, cx + 5.0 * s, cy - 1.0 * s);
+                GdipDrawLine(g, pen, cx + 5.0 * s, cy - 1.0 * s, cx - 4.5 * s, cy - 1.0 * s);
+                GdipDrawLine(g, pen, cx - 4.5 * s, cy - 1.0 * s, cx - 1.0 * s, cy - 4.5 * s);
+                GdipDrawLine(g, pen, cx - 4.5 * s, cy - 1.0 * s, cx - 1.0 * s, cy + 2.5 * s);
             }
         }
         ButtonKind::Copy => {
             if !pen.is_null() {
-                GdipDrawRectangle(g, pen, cx - 5.5, cy - 6.5, 9.0, 11.0);
-                GdipDrawRectangle(g, pen, cx - 2.5, cy - 3.5, 9.0, 11.0);
+                GdipDrawRectangle(g, pen, cx - 5.5 * s, cy - 6.5 * s, 9.0 * s, 11.0 * s);
+                GdipDrawRectangle(g, pen, cx - 2.5 * s, cy - 3.5 * s, 9.0 * s, 11.0 * s);
             }
         }
         ButtonKind::Save => {
             if !pen.is_null() {
-                GdipDrawRectangle(g, pen, cx - 6.0, cy - 6.0, 12.0, 12.0);
-                GdipDrawRectangle(g, pen, cx - 3.5, cy - 6.0, 7.0, 4.0);
-                GdipDrawRectangle(g, pen, cx - 3.5, cy + 1.0, 7.0, 5.0);
+                GdipDrawRectangle(g, pen, cx - 6.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s);
+                GdipDrawRectangle(g, pen, cx - 3.5 * s, cy - 6.0 * s, 7.0 * s, 4.0 * s);
+                GdipDrawRectangle(g, pen, cx - 3.5 * s, cy + 1.0 * s, 7.0 * s, 5.0 * s);
             }
         }
         ButtonKind::Close => {
             if !pen.is_null() {
-                GdipDrawLine(g, pen, cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
-                GdipDrawLine(g, pen, cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0);
+                GdipDrawLine(g, pen, cx - 5.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy + 5.0 * s);
+                GdipDrawLine(g, pen, cx + 5.0 * s, cy - 5.0 * s, cx - 5.0 * s, cy + 5.0 * s);
             }
         }
-        ButtonKind::Tool(Tool::Select) => {}
+        ButtonKind::TextDec => {
+            if !pen.is_null() {
+                GdipDrawLine(g, pen, cx - 4.5 * s, cy, cx + 4.5 * s, cy);
+            }
+        }
+        ButtonKind::TextInc => {
+            if !pen.is_null() {
+                GdipDrawLine(g, pen, cx - 4.5 * s, cy, cx + 4.5 * s, cy);
+                GdipDrawLine(g, pen, cx, cy - 4.5 * s, cx, cy + 4.5 * s);
+            }
+        }
+        ButtonKind::TextReadout | ButtonKind::Tool(Tool::Select) => {}
     }
     if !pen.is_null() {
         GdipDeletePen(pen);
@@ -1274,23 +1952,25 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
     let panel_shadow = with_alpha(0x00_000000, 0.20 * reveal);
     let panel_border = with_alpha(0x00_A8A8A8, reveal.max(0.25));
 
-    // Lightshot-style soft light-gray rounded toolbar panels (first 3 = action bar, rest = edit bar)
-    let groups: [&[ToolbarButton]; 2] = if st.buttons.len() >= 3 {
-        [&st.buttons[..3], &st.buttons[3..]]
-    } else {
-        [&st.buttons[..], &[]]
-    };
-    for grp in groups {
-        if grp.is_empty() {
-            continue;
+    for group in [BarGroup::Action, BarGroup::Edit, BarGroup::Size] {
+        let mut iter = st.buttons.iter().filter(|b| b.group == group);
+        let Some(first) = iter.next() else { continue };
+        let (mut l, mut t, mut r, mut b) = (first.rect.left, first.rect.top, first.rect.right, first.rect.bottom);
+        for btn in iter {
+            l = l.min(btn.rect.left);
+            t = t.min(btn.rect.top);
+            r = r.max(btn.rect.right);
+            b = b.max(btn.rect.bottom);
         }
-        let left = (grp.iter().map(|b| b.rect.left).min().unwrap() - 4) as f32;
-        let top = (grp.iter().map(|b| b.rect.top).min().unwrap() - 4) as f32 + slide_y;
-        let right = (grp.iter().map(|b| b.rect.right).max().unwrap() + 4) as f32;
-        let bottom = (grp.iter().map(|b| b.rect.bottom).max().unwrap() + 4) as f32 + slide_y;
-        fill_round(g, left + 1.0, top + 1.5, right - left, bottom - top, 5.0, panel_shadow);
-        fill_round(g, left, top, right - left, bottom - top, 5.0, panel_bg);
-        stroke_round(g, left, top, right - left, bottom - top, 5.0, panel_border, 1.0);
+        let panel_rc = RectF::new(
+            (l - BAR_PAD) as f32,
+            (t - BAR_PAD) as f32 + slide_y,
+            (r - l + BAR_PAD * 2) as f32,
+            (b - t + BAR_PAD * 2) as f32,
+        );
+        fill_round(g, panel_rc.x + 1.0, panel_rc.y + 2.0, panel_rc.width, panel_rc.height, 10.0, panel_shadow);
+        fill_round(g, panel_rc.x, panel_rc.y, panel_rc.width, panel_rc.height, 10.0, panel_bg);
+        stroke_round(g, panel_rc, 10.0, panel_border, 1.0);
     }
 
     let sel_color = with_alpha(current_color(st), reveal.max(0.2));
@@ -1300,43 +1980,64 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
             ButtonKind::Tool(t) => st.tool == t,
             _ => false,
         };
+        let size_info = active_size_info(st);
+        let disabled = match (btn.kind, size_info) {
+            (ButtonKind::TextDec, Some((cur, min_v, _, _))) => cur <= min_v,
+            (ButtonKind::TextInc, Some((cur, _, max_v, _))) => cur >= max_v,
+            _ => false,
+        };
         let x = btn.rect.left as f32;
         let y = btn.rect.top as f32 + slide_y;
         let w = btn.rect.width() as f32;
         let h = btn.rect.height() as f32;
 
+        if btn.kind == ButtonKind::TextReadout {
+            // Subtle neutral hairline dividers framing the fixed-width size readout
+            let mut div_pen: *mut GpPen = ptr::null_mut();
+            if GdipCreatePen1(with_alpha(0x00_000000, 0.10 * reveal), 1.0, UnitPixel, &mut div_pen) == 0
+                && !div_pen.is_null()
+            {
+                GdipDrawLine(g, div_pen, x - 1.5, y + 8.0, x - 1.5, y + h - 8.0);
+                GdipDrawLine(g, div_pen, x + w + 1.5, y + 8.0, x + w + 1.5, y + h - 8.0);
+                GdipDeletePen(div_pen);
+            }
+            let cur_val = size_info.map(|(v, _, _, _)| v).unwrap_or(st.text_size);
+            let lbl = format!("{}", cur_val);
+            draw_pill_cached(g, st, RectF::new(x, y, w, h), &lbl, with_alpha(0x00_1F2937, reveal.max(0.25)));
+            continue;
+        }
+
         if active {
-            fill_round(g, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 3.0, with_alpha(0x00_D0E4F7, reveal));
-            stroke_round(g, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 3.0, with_alpha(0x00_3B82F6, reveal), 1.0);
-        } else if h_amt > 0.01 {
+            let act_rc = RectF::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0);
+            fill_round(g, act_rc.x, act_rc.y, act_rc.width, act_rc.height, 5.0, with_alpha(0x00_D0E4F7, reveal));
+            stroke_round(g, act_rc, 5.0, with_alpha(0x00_3B82F6, reveal), 1.0);
+        } else if h_amt > 0.01 && !disabled {
             let hbase = if btn.kind == ButtonKind::Close { 0x00_FEE2E2 } else { 0x00_DCDCDC };
-            fill_round(g, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 3.0, with_alpha(hbase, h_amt * reveal));
+            fill_round(g, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 5.0, with_alpha(hbase, h_amt * reveal));
         }
 
         let base_icon = if active {
             0xFF_1D4ED8
+        } else if disabled {
+            0xFF_A3A3A3
         } else if btn.kind == ButtonKind::Close {
             lerp_color(0xFF_3A3A3A, 0xFF_DC2626, h_amt)
         } else {
             0xFF_3A3A3A
         };
         let icon_col = with_alpha(base_icon, reveal.max(0.2));
-        draw_icon(g, btn.kind, x, y, w, h, icon_col, sel_color);
+        draw_icon(g, btn.kind, RectF::new(x, y, w, h), icon_col, sel_color);
     }
 
-    // Inline simple color picker popover below the screenshot selection box
     if st.color_picker_anim > 0.01 {
         if let Some((cp_rect, swatches)) = color_picker_rects(st) {
             let ca = ease_out_cubic(st.color_picker_anim);
             let slide = (1.0 - ca) * 6.0;
-            let px = cp_rect.left as f32;
-            let py = cp_rect.top as f32 + slide;
-            let pw = cp_rect.width() as f32;
-            let ph = cp_rect.height() as f32;
+            let cp_rc = RectF::new(cp_rect.left as f32, cp_rect.top as f32 + slide, cp_rect.width() as f32, cp_rect.height() as f32);
 
-            fill_round(g, px + 1.0, py + 2.0, pw, ph, 7.0, with_alpha(0x00_000000, 0.22 * ca));
-            fill_round(g, px, py, pw, ph, 7.0, with_alpha(0x00_F8FAFC, 0.98 * ca));
-            stroke_round(g, px, py, pw, ph, 7.0, with_alpha(0x00_CBD5E1, ca), 1.0);
+            fill_round(g, cp_rc.x + 1.0, cp_rc.y + 2.0, cp_rc.width, cp_rc.height, 10.0, with_alpha(0x00_000000, 0.22 * ca));
+            fill_round(g, cp_rc.x, cp_rc.y, cp_rc.width, cp_rc.height, 10.0, with_alpha(0x00_F8FAFC, 0.98 * ca));
+            stroke_round(g, cp_rc, 10.0, with_alpha(0x00_CBD5E1, ca), 1.0);
 
             for (i, sw) in swatches.iter().enumerate() {
                 let col = with_alpha(PALETTE[i], ca);
@@ -1346,13 +2047,13 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
                 let is_sel = st.custom_color == PALETTE[i];
                 let is_hov = st.color_hover == Some(i);
 
-                fill_round(g, sx, sy, ss, ss, 5.0, col);
+                fill_round(g, sx, sy, ss, ss, 6.0, col);
                 if is_sel {
-                    stroke_round(g, sx - 2.0, sy - 2.0, ss + 4.0, ss + 4.0, 6.0, with_alpha(0x00_2563EB, ca), 2.0);
+                    stroke_round(g, RectF::new(sx - 2.0, sy - 2.0, ss + 4.0, ss + 4.0), 8.0, with_alpha(0x00_2563EB, ca), 2.0);
                 } else if is_hov {
-                    stroke_round(g, sx - 1.5, sy - 1.5, ss + 3.0, ss + 3.0, 6.0, with_alpha(0x00_64748B, ca), 1.5);
+                    stroke_round(g, RectF::new(sx - 1.5, sy - 1.5, ss + 3.0, ss + 3.0), 8.0, with_alpha(0x00_64748B, ca), 1.5);
                 } else if PALETTE[i] == 0xFFFF_FFFF {
-                    stroke_round(g, sx, sy, ss, ss, 5.0, with_alpha(0x00_CBD5E1, ca), 1.0);
+                    stroke_round(g, RectF::new(sx, sy, ss, ss), 6.0, with_alpha(0x00_CBD5E1, ca), 1.0);
                 }
             }
         }
@@ -1362,11 +2063,14 @@ unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
 unsafe fn handle_button_click(kind: ButtonKind) {
     match kind {
         ButtonKind::Tool(t) => {
-            commit_text_edit_standalone();
             let dirty = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                 let st = borrow.as_mut()?;
+                commit_text_edit(st);
                 st.tool = if st.tool == t { Tool::Select } else { t };
+                if !can_move_text(st.tool) {
+                    st.hover_text = None;
+                }
                 queue_dirty_ui(st);
                 st.dirty_pending = false;
                 st.dirty_rect.take().map(|r| (st.hwnd, r))
@@ -1376,12 +2080,28 @@ unsafe fn handle_button_click(kind: ButtonKind) {
                 UpdateWindow(h);
             }
         }
+        ButtonKind::TextDec | ButtonKind::TextInc => {
+            let dir = if kind == ButtonKind::TextInc { 1 } else { -1 };
+            let dirty = STATE.with(|s| {
+                let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                let st = borrow.as_mut()?;
+                adjust_active_size(st, dir);
+                st.dirty_pending = false;
+                st.dirty_rect.take().map(|r| (st.hwnd, r))
+            });
+            if let Some((h, r)) = dirty {
+                InvalidateRect(h, &r, 0);
+                UpdateWindow(h);
+            }
+        }
+        ButtonKind::TextReadout => {}
         ButtonKind::Color => {
             let dirty = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                 let st = borrow.as_mut()?;
                 st.color_picker_open = !st.color_picker_open;
                 st.color_hover = None;
+                update_tooltip(st);
                 queue_dirty_ui(st);
                 st.dirty_pending = false;
                 st.dirty_rect.take().map(|r| (st.hwnd, r))
@@ -1395,8 +2115,11 @@ unsafe fn handle_button_click(kind: ButtonKind) {
             let dirty = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                 let st = borrow.as_mut()?;
+                commit_text_edit(st);
                 st.annotations.pop();
                 st.ann_anim.pop();
+                st.hover_text = None;
+                st.drag_text_idx = None;
                 queue_dirty_ui(st);
                 st.dirty_pending = false;
                 st.dirty_rect.take().map(|r| (st.hwnd, r))
@@ -1444,13 +2167,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
                     let mut anim_dirty = false;
 
-                    // Marching ants border animation at smooth 60fps when selection exists
                     if st.sel.is_some() {
                         st.dash_offset = (st.dash_offset + dt * 16.0) % 12.0;
                         anim_dirty = true;
                     }
 
-                    // Smooth toolbar reveal animation
                     let target_reveal = if st.sel.is_some() { 1.0 } else { 0.0 };
                     let r_diff = target_reveal - st.ui_reveal;
                     if r_diff.abs() > 0.005 {
@@ -1460,7 +2181,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         st.ui_reveal = target_reveal;
                     }
 
-                    // Smooth per-button hover fade
                     let btn_count = st.buttons.len().min(st.hover_anim.len());
                     for i in 0..btn_count {
                         let target = if st.hover_btn == Some(i) { 1.0 } else { 0.0 };
@@ -1473,7 +2193,27 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         }
                     }
 
-                    // Smooth pop-in pulse on newly committed annotations
+                    let tt_target = if st.sel.is_some()
+                        && st.drag == DragMode::None
+                        && (st.color_hover.is_some() || st.hover_btn.is_some())
+                        && st.tooltip_spec.is_some()
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let tt_diff = tt_target - st.tooltip_anim;
+                    if tt_diff.abs() > 0.005 {
+                        st.tooltip_anim = (st.tooltip_anim + tt_diff * (dt * 16.0).min(1.0)).clamp(0.0, 1.0);
+                        anim_dirty = true;
+                    } else {
+                        st.tooltip_anim = tt_target;
+                        if tt_target == 0.0 && st.tooltip_spec.is_some() {
+                            st.tooltip_spec = None;
+                            anim_dirty = true;
+                        }
+                    }
+
                     for p in st.ann_anim.iter_mut() {
                         if *p < 1.0 {
                             *p = (*p + dt * 4.2).min(1.0);
@@ -1481,7 +2221,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         }
                     }
 
-                    // Smooth 60fps color picker popover reveal
                     let cp_target = if st.color_picker_open { 1.0 } else { 0.0 };
                     let cp_diff = cp_target - st.color_picker_anim;
                     if cp_diff.abs() > 0.005 {
@@ -1489,6 +2228,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         anim_dirty = true;
                     } else {
                         st.color_picker_anim = cp_target;
+                    }
+
+                    if st.text_active {
+                        let prev_on = (st.text_blink % 1.0) < 0.55;
+                        st.text_blink += dt;
+                        let next_on = (st.text_blink % 1.0) < 0.55;
+                        if prev_on != next_on {
+                            anim_dirty = true;
+                        }
                     }
 
                     if anim_dirty && !st.dirty_pending {
@@ -1508,41 +2256,236 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             0
         }
-        WM_CTLCOLOREDIT => {
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, rgb(255, 59, 48));
-            SetBkColor(hdc, rgb(255, 255, 255));
-            GetStockObject(0) // WHITE_BRUSH (no GDI leak)
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-            if wparam == VK_ESCAPE {
-                let edit_to_destroy = STATE.with(|s| {
-                    let mut borrow = s.try_borrow_mut().ok()?;
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            if delta != 0 {
+                let dir = if delta > 0 { 1 } else { -1 };
+                let dirty = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
                     let st = borrow.as_mut()?;
-                    if st.text_edit != 0 {
-                        let e = st.text_edit;
-                        st.text_edit = 0;
-                        return Some((e, st.hwnd));
+                    if active_size_info(st).is_some() {
+                        adjust_active_size(st, dir);
+                        st.dirty_pending = false;
+                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
                     }
                     None
                 });
-                if let Some((e, h)) = edit_to_destroy {
-                    DestroyWindow(e);
-                    SetFocus(h);
+                if let Some((h, r)) = dirty {
+                    InvalidateRect(h, &r, 0);
+                    UpdateWindow(h);
+                }
+            }
+            0
+        }
+        WM_CHAR => {
+            let unit = (wparam & 0xFFFF) as u16;
+            let dirty = STATE.with(|s| {
+                let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                let st = borrow.as_mut()?;
+                if !st.text_active {
+                    return None;
+                }
+                // Ignore control chars (Enter, Backspace, Esc, Ctrl+V, Ctrl+Backspace DEL handled in WM_KEYDOWN)
+                if unit < 0x20 || unit == 0x7F {
+                    return None;
+                }
+                let ch = if (0xD800..=0xDBFF).contains(&unit) {
+                    st.pending_surrogate = Some(unit);
+                    return None;
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    if let Some(hi) = st.pending_surrogate.take() {
+                        char::decode_utf16([hi, unit]).next().and_then(|r| r.ok())
+                    } else {
+                        None
+                    }
                 } else {
-                    close_overlay();
+                    st.pending_surrogate = None;
+                    char::from_u32(unit as u32)
+                };
+                let c = ch?;
+                let idx = st.text_cursor.min(st.text_buf.len());
+                st.text_buf.insert(idx, c);
+                st.text_cursor = idx + c.len_utf8();
+                st.text_blink = 0.0;
+                queue_dirty_ui(st);
+                st.dirty_pending = false;
+                st.dirty_rect.take().map(|r| (st.hwnd, r))
+            });
+            if let Some((h, r)) = dirty {
+                InvalidateRect(h, &r, 0);
+                UpdateWindow(h);
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+            let text_active = STATE.with(|s| {
+                s.try_borrow().ok().and_then(|b| b.as_ref().map(|st| st.text_active)).unwrap_or(false)
+            });
+            if text_active {
+                let dirty = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                    let st = borrow.as_mut()?;
+                    let mut changed = false;
+                    match wparam {
+                        VK_ESCAPE => {
+                            cancel_text_edit(st);
+                            changed = true;
+                        }
+                        VK_RETURN => {
+                            if shift {
+                                let idx = st.text_cursor.min(st.text_buf.len());
+                                st.text_buf.insert(idx, '\n');
+                                st.text_cursor = idx + 1;
+                                st.text_blink = 0.0;
+                                queue_dirty_ui(st);
+                            } else {
+                                commit_text_edit(st);
+                                refresh_hover_text_at_cursor(st);
+                            }
+                            changed = true;
+                        }
+                        k if k == VK_BACK as usize => {
+                            if st.text_cursor > 0 {
+                                if ctrl {
+                                    let mut start = prev_char_boundary(&st.text_buf, st.text_cursor);
+                                    while start > 0 {
+                                        let ch = st.text_buf[..start].chars().next_back().unwrap_or(' ');
+                                        if !ch.is_whitespace() { break; }
+                                        start = prev_char_boundary(&st.text_buf, start);
+                                    }
+                                    while start > 0 {
+                                        let ch = st.text_buf[..start].chars().next_back().unwrap_or(' ');
+                                        if ch.is_whitespace() { break; }
+                                        start = prev_char_boundary(&st.text_buf, start);
+                                    }
+                                    st.text_buf.drain(start..st.text_cursor);
+                                    st.text_cursor = start;
+                                } else {
+                                    let prev = prev_char_boundary(&st.text_buf, st.text_cursor);
+                                    st.text_buf.drain(prev..st.text_cursor);
+                                    st.text_cursor = prev;
+                                }
+                                st.text_blink = 0.0;
+                                queue_dirty_ui(st);
+                                changed = true;
+                            }
+                        }
+                        k if k == VK_DELETE as usize => {
+                            if st.text_cursor < st.text_buf.len() {
+                                let next = next_char_boundary(&st.text_buf, st.text_cursor);
+                                st.text_buf.drain(st.text_cursor..next);
+                                st.text_blink = 0.0;
+                                queue_dirty_ui(st);
+                                changed = true;
+                            }
+                        }
+                        VK_LEFT => {
+                            st.text_cursor = prev_char_boundary(&st.text_buf, st.text_cursor);
+                            st.text_blink = 0.0;
+                            queue_dirty_ui(st);
+                            changed = true;
+                        }
+                        VK_RIGHT => {
+                            st.text_cursor = next_char_boundary(&st.text_buf, st.text_cursor);
+                            st.text_blink = 0.0;
+                            queue_dirty_ui(st);
+                            changed = true;
+                        }
+                        VK_HOME => {
+                            let line_start = st.text_buf[..st.text_cursor.min(st.text_buf.len())]
+                                .rfind('\n')
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            st.text_cursor = line_start;
+                            st.text_blink = 0.0;
+                            queue_dirty_ui(st);
+                            changed = true;
+                        }
+                        VK_END => {
+                            let cur = st.text_cursor.min(st.text_buf.len());
+                            let line_end = st.text_buf[cur..]
+                                .find('\n')
+                                .map(|i| cur + i)
+                                .unwrap_or(st.text_buf.len());
+                            st.text_cursor = line_end;
+                            st.text_blink = 0.0;
+                            queue_dirty_ui(st);
+                            changed = true;
+                        }
+                        VK_V if ctrl => {
+                            if let Some(clip) = read_clipboard_text(st.hwnd) {
+                                let idx = st.text_cursor.min(st.text_buf.len());
+                                st.text_buf.insert_str(idx, &clip);
+                                st.text_cursor = idx + clip.len();
+                                st.text_blink = 0.0;
+                                queue_dirty_ui(st);
+                                changed = true;
+                            }
+                        }
+                        VK_OEM_PLUS | VK_ADD if ctrl => {
+                            adjust_active_size(st, 1);
+                            changed = true;
+                        }
+                        VK_OEM_MINUS | VK_SUBTRACT if ctrl => {
+                            adjust_active_size(st, -1);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        st.dirty_pending = false;
+                        st.dirty_rect.take().map(|r| (st.hwnd, r))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((h, r)) = dirty {
+                    InvalidateRect(h, &r, 0);
+                    UpdateWindow(h);
                 }
                 return 0;
             }
+            if wparam == VK_ESCAPE {
+                close_overlay();
+                return 0;
+            }
             if wparam == VK_RETURN {
-                let has_edit = STATE.with(|s| {
-                    s.try_borrow().ok().and_then(|b| b.as_ref().map(|st| st.text_edit != 0)).unwrap_or(false)
+                do_copy();
+                return 0;
+            }
+            if ctrl && (wparam == VK_OEM_PLUS || wparam == VK_ADD) {
+                let dirty = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                    let st = borrow.as_mut()?;
+                    if active_size_info(st).is_some() {
+                        adjust_active_size(st, 1);
+                        st.dirty_pending = false;
+                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
+                    }
+                    None
                 });
-                if has_edit {
-                    commit_text_edit_standalone();
-                } else {
-                    do_copy();
+                if let Some((h, r)) = dirty {
+                    InvalidateRect(h, &r, 0);
+                    UpdateWindow(h);
+                }
+                return 0;
+            }
+            if ctrl && (wparam == VK_OEM_MINUS || wparam == VK_SUBTRACT) {
+                let dirty = STATE.with(|s| {
+                    let Ok(mut borrow) = s.try_borrow_mut() else { return None };
+                    let st = borrow.as_mut()?;
+                    if active_size_info(st).is_some() {
+                        adjust_active_size(st, -1);
+                        st.dirty_pending = false;
+                        return st.dirty_rect.take().map(|r| (st.hwnd, r));
+                    }
+                    None
+                });
+                if let Some((h, r)) = dirty {
+                    InvalidateRect(h, &r, 0);
+                    UpdateWindow(h);
                 }
                 return 0;
             }
@@ -1553,6 +2496,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     st.sel = Some(RECT::new(0, 0, st.capture.width, st.capture.height));
                     st.drag = DragMode::None;
                     st.color_picker_open = false;
+                    clear_tooltip(st);
                     st.ui_reveal = 1.0;
                     compute_layout(st);
                     queue_dirty_full(st);
@@ -1580,6 +2524,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let st = borrow.as_mut()?;
                     st.annotations.pop();
                     st.ann_anim.pop();
+                    st.hover_text = None;
+                    st.drag_text_idx = None;
                     queue_dirty_ui(st);
                     st.dirty_pending = false;
                     st.dirty_rect.take().map(|r| (st.hwnd, r))
@@ -1598,6 +2544,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     if let Some(st) = borrow.as_ref() {
                         if st.hover_btn.is_some() {
                             SetCursor(LoadCursorW(0, IDC_HAND));
+                            return true;
+                        }
+                        if st.drag == DragMode::MovingText
+                            || (st.drag == DragMode::None && !st.text_active && st.hover_text.is_some())
+                        {
+                            SetCursor(LoadCursorW(0, IDC_SIZEALL));
                             return true;
                         }
                         if st.tool == Tool::Text {
@@ -1620,12 +2572,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let x = loword_i32(lparam);
             let y = hiword_i32(lparam);
 
-            enum MouseAction {
-                SpawnText,
-                Capture,
-                None,
-            }
-
             let swatch_hit = STATE.with(|s| {
                 let mut borrow = s.try_borrow_mut().ok()?;
                 let st = borrow.as_mut()?;
@@ -1638,7 +2584,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             st.custom_color = PALETTE[i];
                             (st.on_color_changed)(PALETTE[i]);
                             st.color_picker_open = false;
-                            st.color_hover = None;
+                            clear_tooltip(st);
+                            st.text_blink = 0.0;
                             queue_dirty_ui(st);
                             st.dirty_pending = false;
                             return Some(st.dirty_rect.take().map(|r| (st.hwnd, r)));
@@ -1650,6 +2597,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 st.color_picker_open = false;
                 st.color_hover = None;
+                update_tooltip(st);
                 queue_dirty_ui(st);
                 None
             });
@@ -1676,36 +2624,46 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return 0;
             }
 
-            commit_text_edit_standalone();
-
-            let action = STATE.with(|s| {
+            let (need_capture, immediate_dirty) = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else {
-                    return MouseAction::None;
+                    return (false, None);
                 };
                 let Some(st) = borrow.as_mut() else {
-                    return MouseAction::None;
+                    return (false, None);
                 };
                 if st.sel.is_some() && st.tool != Tool::Select {
                     let c = current_color(st);
                     match st.tool {
-                        Tool::Text => return MouseAction::SpawnText,
+                        Tool::Text => {
+                            if let Some((idx, (_, _, bw, bh))) = hit_test_text(st, x, y) {
+                                commit_text_edit(st);
+                                if begin_text_drag(st, idx, (bw, bh), x, y) {
+                                    st.dirty_pending = false;
+                                    return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                                }
+                            }
+                            start_text_edit(st, x, y);
+                            st.dirty_pending = false;
+                            return (false, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                        }
                         Tool::Pen => {
+                            commit_text_edit(st);
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Pen {
                                 points: vec![(x as f32, y as f32)],
                                 color: c,
-                                width: 3.0,
+                                width: st.stroke_size as f32,
                             });
-                            return MouseAction::Capture;
+                            return (true, None);
                         }
                         Tool::Marker => {
                             st.drag = DragMode::Drawing;
                             st.active_ann = Some(Annotation::Marker {
                                 points: vec![(x as f32, y as f32)],
                                 color: c,
-                                width: 18.0,
+                                width: st.marker_size as f32,
                             });
-                            return MouseAction::Capture;
+                            return (true, None);
                         }
                         Tool::Line => {
                             st.drag = DragMode::Drawing;
@@ -1713,9 +2671,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 start: (x as f32, y as f32),
                                 end: (x as f32, y as f32),
                                 color: c,
-                                width: 3.0,
+                                width: st.stroke_size as f32,
                             });
-                            return MouseAction::Capture;
+                            return (true, None);
                         }
                         Tool::Arrow => {
                             st.drag = DragMode::Drawing;
@@ -1723,9 +2681,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 start: (x as f32, y as f32),
                                 end: (x as f32, y as f32),
                                 color: c,
-                                width: 3.5,
+                                width: st.stroke_size as f32,
                             });
-                            return MouseAction::Capture;
+                            return (true, None);
                         }
                         Tool::Rect => {
                             st.drag = DragMode::Drawing;
@@ -1733,9 +2691,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 start: (x as f32, y as f32),
                                 end: (x as f32, y as f32),
                                 color: c,
-                                width: 3.0,
+                                width: st.stroke_size as f32,
                             });
-                            return MouseAction::Capture;
+                            return (true, None);
                         }
                         Tool::Select => {}
                     }
@@ -1745,35 +2703,50 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let r = sel_raw.normalized();
                     let rm = hit_test_resize(r, x, y);
                     if rm != DragMode::None {
+                        commit_text_edit(st);
+                        clear_tooltip(st);
                         st.drag = rm;
                         st.drag_start = (x, y);
                         st.sel_origin = r;
-                        return MouseAction::Capture;
+                        return (true, None);
+                    }
+                    if let Some((idx, (_, _, bw, bh))) = hit_test_text(st, x, y) {
+                        commit_text_edit(st);
+                        if begin_text_drag(st, idx, (bw, bh), x, y) {
+                            st.dirty_pending = false;
+                            return (true, st.dirty_rect.take().map(|r| (st.hwnd, r)));
+                        }
                     }
                     if r.contains(x, y) {
+                        commit_text_edit(st);
+                        clear_tooltip(st);
                         st.drag = DragMode::Moving;
                         st.drag_start = (x, y);
                         st.sel_origin = r;
-                        return MouseAction::Capture;
+                        return (true, None);
                     }
                 }
 
                 // Start fresh selection anywhere across all 3 monitors
+                commit_text_edit(st);
+                clear_tooltip(st);
                 st.sel = Some(RECT::new(x, y, x, y));
                 st.annotations.clear();
+                st.hover_text = None;
+                st.drag_text_idx = None;
                 st.tool = Tool::Select;
                 st.drag = DragMode::Selecting;
                 st.drag_start = (x, y);
                 queue_dirty_full(st);
-                MouseAction::Capture
+                (true, None)
             });
 
-            match action {
-                MouseAction::SpawnText => spawn_text_edit_standalone(x, y),
-                MouseAction::Capture => {
-                    SetCapture(hwnd);
-                }
-                MouseAction::None => {}
+            if let Some((h, r)) = immediate_dirty {
+                InvalidateRect(h, &r, 0);
+                UpdateWindow(h);
+            }
+            if need_capture {
+                SetCapture(hwnd);
             }
             0
         }
@@ -1796,24 +2769,45 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                     }
                                 }
                             }
-                            if new_cp_hover != st.color_hover {
+                            let hover_changed = new_cp_hover != st.color_hover;
+                            if hover_changed {
                                 st.color_hover = new_cp_hover;
-                                queue_dirty_ui(st);
                             }
 
                             let mut new_hover = None;
                             for (i, btn) in st.buttons.iter().enumerate() {
-                                if btn.rect.contains(x, y) {
+                                if btn.kind != ButtonKind::TextReadout && btn.rect.contains(x, y) {
                                     new_hover = Some(i);
                                     break;
                                 }
                             }
-                            if new_hover != st.hover_btn {
+                            let btn_changed = new_hover != st.hover_btn;
+                            if btn_changed {
                                 st.hover_btn = new_hover;
+                            }
+                            let new_hover_text = if new_hover.is_none()
+                                && new_cp_hover.is_none()
+                                && !st.text_active
+                                && can_move_text(st.tool)
+                            {
+                                hit_test_text(st, x, y).map(|(i, _)| i)
+                            } else {
+                                None
+                            };
+                            let text_hover_changed = new_hover_text != st.hover_text;
+                            if text_hover_changed {
+                                st.hover_text = new_hover_text;
+                            }
+                            if hover_changed || btn_changed {
+                                update_tooltip(st);
+                                queue_dirty_ui(st);
+                            } else if text_hover_changed {
                                 queue_dirty_ui(st);
                             }
                             if new_hover.is_some() || new_cp_hover.is_some() {
                                 SetCursor(LoadCursorW(0, IDC_HAND));
+                            } else if new_hover_text.is_some() {
+                                SetCursor(LoadCursorW(0, IDC_SIZEALL));
                             } else if let Some(sel) = st.sel {
                                 if st.tool == Tool::Text {
                                     SetCursor(LoadCursorW(0, IDC_IBEAM));
@@ -1881,6 +2875,22 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 queue_dirty_ui(st);
                             }
                         }
+                        DragMode::MovingText => {
+                            if let Some(idx) = st.drag_text_idx {
+                                let dx = (x - st.drag_start.0) as f32;
+                                let dy = (y - st.drag_start.1) as f32;
+                                if move_text_annotation(
+                                    &mut st.annotations,
+                                    idx,
+                                    st.drag_text_origin,
+                                    st.drag_text_size,
+                                    (dx, dy),
+                                    (st.capture.width, st.capture.height),
+                                ) {
+                                    queue_dirty_ui(st);
+                                }
+                            }
+                        }
                     }
                     if st.dirty_pending && st.last_paint.elapsed() >= Duration::from_millis(14) {
                         st.dirty_pending = false;
@@ -1897,6 +2907,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_LBUTTONUP => {
+            let x = loword_i32(lparam);
+            let y = hiword_i32(lparam);
             let (need_release, dirty) = STATE.with(|s| {
                 let Ok(mut borrow) = s.try_borrow_mut() else {
                     return (false, None);
@@ -1910,6 +2922,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             st.annotations.push(ann);
                             st.ann_anim.push(0.0);
                         }
+                    } else if st.drag == DragMode::MovingText {
+                        st.drag_text_idx = None;
+                        st.hover_text = hit_test_text(st, x, y).map(|(i, _)| i);
                     } else if let Some(sel) = st.sel {
                         let n = sel.normalized();
                         if n.width() < 4 || n.height() < 4 {
@@ -1939,5 +2954,116 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_specs_cover_buttons_and_palette() {
+        assert_eq!(PALETTE_NAMES.len(), PALETTE.len());
+        let check = |kind, label, keys: &[&str]| {
+            let s = tooltip_spec_for_button(kind, 0xFFFF_3B30).unwrap();
+            assert_eq!(s.label, label);
+            assert_eq!(s.keys, keys);
+        };
+        check(ButtonKind::Copy, "Copy", &["Ctrl", "C"]);
+        check(ButtonKind::Save, "Save", &["Ctrl", "S"]);
+        check(ButtonKind::Close, "Close", &["Esc"]);
+        check(ButtonKind::Undo, "Undo", &["Ctrl", "Z"]);
+        check(ButtonKind::TextDec, "Decrease size", &["Ctrl", "−"]);
+        check(ButtonKind::TextInc, "Increase size", &["Ctrl", "+"]);
+        check(ButtonKind::Tool(Tool::Pen), "Pen", &[]);
+        check(ButtonKind::Tool(Tool::Line), "Line", &[]);
+        check(ButtonKind::Tool(Tool::Arrow), "Arrow", &[]);
+        check(ButtonKind::Tool(Tool::Rect), "Rectangle", &[]);
+        check(ButtonKind::Tool(Tool::Marker), "Marker", &[]);
+        check(ButtonKind::Tool(Tool::Text), "Text", &[]);
+        let color_s = tooltip_spec_for_button(ButtonKind::Color, 0xFFFF_3B30).unwrap();
+        assert_eq!(color_s.label, "Color");
+        assert_eq!(color_s.swatch, Some(0xFFFF_3B30));
+        assert_eq!(tooltip_spec_for_button(ButtonKind::TextReadout, 0), None);
+        assert_eq!(tooltip_spec_for_button(ButtonKind::Tool(Tool::Select), 0), None);
+    }
+
+    #[test]
+    fn tooltip_rect_positions_flips_and_clamps() {
+        let mon = RECT::new(0, 0, 1000, 800);
+        let sel = RECT::new(200, 200, 600, 500);
+
+        let rect_tuple = |r: RECT| (r.left, r.top, r.right, r.bottom);
+
+        // Action bar centered below button
+        let copy_btn = RECT::new(460, 513, 502, 555);
+        let r = compute_tooltip_rect(copy_btn, TooltipSide::Below, (110, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (426, 567, 536, 595));
+
+        let low_btn = RECT::new(460, 740, 502, 782);
+        let r = compute_tooltip_rect(low_btn, TooltipSide::Below, (110, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (426, 700, 536, 728));
+
+        let cp = RECT::new(300, 568, 600, 614);
+        let r = compute_tooltip_rect(copy_btn, TooltipSide::Below, (110, 28), sel, mon, Some(cp), 12);
+        assert_eq!(rect_tuple(r), (426, 473, 536, 501));
+
+        let right_btn = RECT::new(950, 513, 992, 555);
+        let r = compute_tooltip_rect(right_btn, TooltipSide::Below, (110, 28), sel, mon, None, 12);
+        assert_eq!(r.right, 996);
+
+        let edit_r = RECT::new(613, 300, 653, 340);
+        let r = compute_tooltip_rect(edit_r, TooltipSide::Side, (90, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (665, 306, 755, 334));
+
+        let edit_edge = RECT::new(950, 300, 990, 340);
+        let r = compute_tooltip_rect(edit_edge, TooltipSide::Side, (90, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (848, 306, 938, 334));
+
+        let edit_l = RECT::new(140, 300, 180, 340);
+        let r = compute_tooltip_rect(edit_l, TooltipSide::Side, (90, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (38, 306, 128, 334));
+
+        let edit_l_edge = RECT::new(10, 300, 50, 340);
+        let r = compute_tooltip_rect(edit_l_edge, TooltipSide::Side, (90, 28), sel, mon, None, 12);
+        assert_eq!(rect_tuple(r), (62, 306, 152, 334));
+    }
+
+    #[test]
+    fn text_move_rules_and_clamping() {
+        assert!(can_move_text(Tool::Select));
+        assert!(can_move_text(Tool::Text));
+        assert!(!can_move_text(Tool::Pen));
+        assert!(!can_move_text(Tool::Line));
+        assert!(!can_move_text(Tool::Arrow));
+        assert!(!can_move_text(Tool::Rect));
+        assert!(!can_move_text(Tool::Marker));
+
+        assert!(point_in_box(10.0, 20.0, (10.0, 20.0, 80.0, 30.0)));
+        assert!(point_in_box(90.0, 50.0, (10.0, 20.0, 80.0, 30.0)));
+        assert!(!point_in_box(90.5, 25.0, (10.0, 20.0, 80.0, 30.0)));
+
+        assert_eq!(clamp_text_pos((50.0, 60.0), (100.0, 40.0), 800, 600), (50.0, 60.0));
+        assert_eq!(clamp_text_pos((-20.0, -5.0), (100.0, 40.0), 800, 600), (0.0, 0.0));
+        assert_eq!(clamp_text_pos((760.0, 590.0), (100.0, 40.0), 800, 600), (700.0, 560.0));
+        assert_eq!(clamp_text_pos((50.0, 50.0), (900.0, 700.0), 800, 600), (0.0, 0.0));
+
+        let mut anns = vec![
+            Annotation::Line { start: (0.0, 0.0), end: (10.0, 10.0), color: 0xFFFF_FFFF, width: 4.0 },
+            Annotation::Text { pos: (100.0, 120.0), text: "Hello".into(), color: 0xFFFF_3B30, size: 28.0 },
+        ];
+        assert!(!move_text_annotation(&mut anns, 0, (0.0, 0.0), (10.0, 10.0), (5.0, 5.0), (800, 600)));
+        assert!(!move_text_annotation(&mut anns, 5, (0.0, 0.0), (10.0, 10.0), (5.0, 5.0), (800, 600)));
+        assert!(move_text_annotation(&mut anns, 1, (100.0, 120.0), (120.0, 48.0), (40.0, -30.0), (800, 600)));
+        match &anns[1] {
+            Annotation::Text { pos, .. } => assert_eq!(*pos, (140.0, 90.0)),
+            _ => panic!("expected text annotation"),
+        }
+        assert!(move_text_annotation(&mut anns, 1, (140.0, 90.0), (120.0, 48.0), (900.0, 900.0), (800, 600)));
+        match &anns[1] {
+            Annotation::Text { pos, .. } => assert_eq!(*pos, (680.0, 552.0)),
+            _ => panic!("expected text annotation"),
+        }
+        assert!(!move_text_annotation(&mut anns, 1, (680.0, 552.0), (120.0, 48.0), (0.0, 0.0), (800, 600)));
     }
 }

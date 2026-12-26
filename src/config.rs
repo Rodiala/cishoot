@@ -36,6 +36,18 @@ impl SaveFormat {
     }
 }
 
+pub const DEFAULT_TEXT_SIZE: u32 = 28;
+pub const MIN_TEXT_SIZE: u32 = 12;
+pub const MAX_TEXT_SIZE: u32 = 96;
+
+pub const DEFAULT_STROKE_SIZE: u32 = 6;
+pub const MIN_STROKE_SIZE: u32 = 2;
+pub const MAX_STROKE_SIZE: u32 = 24;
+
+pub const DEFAULT_MARKER_SIZE: u32 = 28;
+pub const MIN_MARKER_SIZE: u32 = 12;
+pub const MAX_MARKER_SIZE: u32 = 64;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_enabled: bool,
@@ -44,11 +56,15 @@ pub struct Config {
     pub show_notifications: bool,
     pub keep_selection: bool,
     pub capture_cursor: bool,
+    pub prioritize_screenshot: bool,
     pub last_sel: Option<RECT>,
     pub save_format: SaveFormat,
     pub jpeg_quality: u8, // 1..=100
     pub save_dir: String,
     pub draw_color: u32,
+    pub text_size: u32,
+    pub stroke_size: u32,
+    pub marker_size: u32,
 }
 
 pub fn default_save_dir() -> String {
@@ -97,11 +113,15 @@ impl Default for Config {
             show_notifications: true,
             keep_selection: false,
             capture_cursor: false,
+            prioritize_screenshot: false,
             last_sel: None,
             save_format: SaveFormat::Png,
             jpeg_quality: 100,
             save_dir: default_save_dir(),
             draw_color: 0xFFFF_3B30,
+            text_size: DEFAULT_TEXT_SIZE,
+            stroke_size: DEFAULT_STROKE_SIZE,
+            marker_size: DEFAULT_MARKER_SIZE,
         }
     }
 }
@@ -177,6 +197,7 @@ pub fn load_config() -> Config {
                     "show_notifications" => cfg.show_notifications = parse_bool(v, true),
                     "keep_selection" => cfg.keep_selection = parse_bool(v, false),
                     "capture_cursor" => cfg.capture_cursor = parse_bool(v, false),
+                    "prioritize_screenshot" => cfg.prioritize_screenshot = parse_bool(v, false),
                     "last_sel" => cfg.last_sel = parse_rect(v),
                     "save_format" => cfg.save_format = SaveFormat::from_str(v),
                     "jpeg_quality" => {
@@ -199,6 +220,21 @@ pub fn load_config() -> Config {
                             cfg.draw_color = c | 0xFF00_0000;
                         }
                     }
+                    "text_size" => {
+                        if let Ok(sz) = v.parse::<u32>() {
+                            cfg.text_size = sz.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
+                        }
+                    }
+                    "stroke_size" => {
+                        if let Ok(sz) = v.parse::<u32>() {
+                            cfg.stroke_size = sz.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE);
+                        }
+                    }
+                    "marker_size" => {
+                        if let Ok(sz) = v.parse::<u32>() {
+                            cfg.marker_size = sz.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -207,30 +243,36 @@ pub fn load_config() -> Config {
     cfg
 }
 
-pub fn save_config(cfg: &Config) {
-    let Some(p) = config_path() else { return };
+pub fn save_config(cfg: &Config) -> Result<(), String> {
+    let Some(p) = config_path() else {
+        return Err("APPDATA path unavailable".into());
+    };
     if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {}", e))?;
     }
     let last_sel_line = match cfg.last_sel {
         Some(r) => format!("last_sel={},{},{},{}\n", r.left, r.top, r.right, r.bottom),
         None => String::new(),
     };
     let body = format!(
-        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\n",
+        "hotkey_enabled={}\nhotkey_mods={}\nhotkey_vk={}\nshow_notifications={}\nkeep_selection={}\ncapture_cursor={}\nprioritize_screenshot={}\n{}save_format={}\njpeg_quality={}\nsave_dir={}\ndraw_color=0x{:08X}\ntext_size={}\nstroke_size={}\nmarker_size={}\n",
         cfg.hotkey_enabled,
         cfg.hotkey_mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
         cfg.hotkey_vk,
         cfg.show_notifications,
         cfg.keep_selection,
         cfg.capture_cursor,
+        cfg.prioritize_screenshot,
         last_sel_line,
         cfg.save_format.as_str(),
         cfg.jpeg_quality.clamp(1, 100),
         cfg.save_dir,
         cfg.draw_color,
+        cfg.text_size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
+        cfg.stroke_size.clamp(MIN_STROKE_SIZE, MAX_STROKE_SIZE),
+        cfg.marker_size.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE),
     );
-    let _ = fs::write(p, body);
+    fs::write(p, body).map_err(|e| format!("write config failed: {}", e))
 }
 
 pub fn vk_to_name(vk: u32) -> String {

@@ -1,7 +1,485 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
 use crate::win32::*;
+
+static GEIST_REGULAR: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+static GEIST_BOLD: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
+
+thread_local! {
+    static GEIST_REG_COL: Cell<*mut GpFontCollection> = const { Cell::new(ptr::null_mut()) };
+    static GEIST_BOLD_COL: Cell<*mut GpFontCollection> = const { Cell::new(ptr::null_mut()) };
+}
+
+unsafe fn ensure_single_font_collection(slot: &'static std::thread::LocalKey<Cell<*mut GpFontCollection>>, bytes: &[u8]) -> *mut GpFontCollection {
+    let existing = slot.with(|c| c.get());
+    if !existing.is_null() {
+        return existing;
+    }
+    let mut col: *mut GpFontCollection = ptr::null_mut();
+    if GdipNewPrivateFontCollection(&mut col) != 0 || col.is_null() {
+        return ptr::null_mut();
+    }
+    if GdipPrivateAddMemoryFont(col, bytes.as_ptr() as *const c_void, bytes.len() as i32) != 0 {
+        let _ = GdipDeletePrivateFontCollection(&mut col);
+        return ptr::null_mut();
+    }
+    slot.with(|c| c.set(col));
+    col
+}
+
+pub unsafe fn shutdown_fonts() {
+    for slot in [&GEIST_REG_COL, &GEIST_BOLD_COL] {
+        let mut col = slot.with(|c| c.replace(ptr::null_mut()));
+        if !col.is_null() {
+            let _ = GdipDeletePrivateFontCollection(&mut col);
+        }
+    }
+}
+
+pub unsafe fn create_geist_font(size: f32, bold: bool) -> (*mut GpFontFamily, *mut GpFont) {
+    let col = if bold {
+        ensure_single_font_collection(&GEIST_BOLD_COL, GEIST_BOLD)
+    } else {
+        ensure_single_font_collection(&GEIST_REG_COL, GEIST_REGULAR)
+    };
+    let mut fam: *mut GpFontFamily = ptr::null_mut();
+    if !col.is_null() {
+        let name = wide("Geist");
+        if GdipCreateFontFamilyFromName(name.as_ptr(), col, &mut fam) != 0 {
+            fam = ptr::null_mut();
+        }
+    }
+    if fam.is_null() {
+        let fallback = wide("Segoe UI");
+        if GdipCreateFontFamilyFromName(fallback.as_ptr(), ptr::null(), &mut fam) != 0 || fam.is_null() {
+            return (ptr::null_mut(), ptr::null_mut());
+        }
+    }
+    let style = if bold { FontStyleBold } else { FontStyleRegular };
+    let mut font: *mut GpFont = ptr::null_mut();
+    if GdipCreateFont(fam, size, style, UnitPixel, &mut font) != 0 || font.is_null() {
+        let _ = GdipCreateFont(fam, size, FontStyleRegular, UnitPixel, &mut font);
+    }
+    if font.is_null() {
+        GdipDeleteFontFamily(fam);
+        return (ptr::null_mut(), ptr::null_mut());
+    }
+    (fam, font)
+}
+
+pub unsafe fn create_typographic_format() -> *mut GpStringFormat {
+    let mut generic: *mut GpStringFormat = ptr::null_mut();
+    let mut fmt: *mut GpStringFormat = ptr::null_mut();
+    if GdipStringFormatGetGenericTypographic(&mut generic) == 0
+        && !generic.is_null()
+        && GdipCloneStringFormat(generic, &mut fmt) == 0
+        && !fmt.is_null()
+    {
+        let mut flags: i32 = 0;
+        let _ = GdipGetStringFormatFlags(fmt, &mut flags);
+        let _ = GdipSetStringFormatFlags(
+            fmt,
+            flags | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoWrap,
+        );
+        let _ = GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
+        return fmt;
+    }
+    if GdipCreateStringFormat(
+        StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoWrap,
+        0,
+        &mut fmt,
+    ) == 0
+        && !fmt.is_null()
+    {
+        let _ = GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
+        return fmt;
+    }
+    ptr::null_mut()
+}
+
+pub unsafe fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
+    let mut path: *mut GpPath = ptr::null_mut();
+    if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
+        return ptr::null_mut();
+    }
+    let d = (r * 2.0).min(w).min(h).max(0.0);
+    if d <= 0.01 {
+        GdipDeletePath(path);
+        return ptr::null_mut();
+    }
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    path
+}
+
+pub unsafe fn fill_round(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let p = round_rect_path(x, y, w, h, r);
+    if p.is_null() {
+        return;
+    }
+    let mut br: *mut GpBrush = ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
+        GdipFillPath(g, br, p);
+        GdipDeleteBrush(br);
+    }
+    GdipDeletePath(p);
+}
+
+pub fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+}
+
+pub fn lerp_color(c0: u32, c1: u32, t: f32) -> u32 {
+    let a = lerp_u8((c0 >> 24) as u8, (c1 >> 24) as u8, t);
+    let r = lerp_u8((c0 >> 16) as u8, (c1 >> 16) as u8, t);
+    let g = lerp_u8((c0 >> 8) as u8, (c1 >> 8) as u8, t);
+    let b = lerp_u8(c0 as u8, c1 as u8, t);
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+#[derive(Clone, Copy)]
+pub struct TextEdit {
+    pub cursor_byte: Option<usize>,
+    pub show_caret: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GeistLineFont {
+    fam: *const GpFontFamily,
+    style: i32,
+    size: f32,
+    fmt: *const GpStringFormat,
+}
+
+#[derive(Clone, Copy)]
+struct TextOutline {
+    fg_color: u32,
+    outline_color: u32,
+    outline_w: f32,
+    shadow_color: u32,
+}
+
+pub unsafe fn stroke_round(g: *mut GpGraphics, rc: RectF, r: f32, color: u32, width: f32) {
+    if rc.width <= 0.5 || rc.height <= 0.5 {
+        return;
+    }
+    let p = round_rect_path(rc.x, rc.y, rc.width, rc.height, r);
+    if p.is_null() {
+        return;
+    }
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawPath(g, pen, p);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(p);
+}
+
+pub(crate) unsafe fn stroke_round_dashed(g: *mut GpGraphics, rc: RectF, r: f32, color: u32, width: f32, offset: f32) {
+    if rc.width <= 0.5 || rc.height <= 0.5 {
+        return;
+    }
+    let p = round_rect_path(rc.x, rc.y, rc.width, rc.height, r);
+    if p.is_null() {
+        return;
+    }
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipSetPenDashStyle(pen, DASH_STYLE_DASH);
+        GdipSetPenDashOffset(pen, offset);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(p);
+}
+
+unsafe fn draw_outlined_geist_line(
+    g: *mut GpGraphics,
+    font: GeistLineFont,
+    line: &str,
+    rc: RectF,
+    outline: TextOutline,
+) {
+    let mut path: *mut GpPath = ptr::null_mut();
+    if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
+        return;
+    }
+    let wl: Vec<u16> = line.encode_utf16().collect();
+    let shadow_rc = RectF::new(rc.x, rc.y + (font.size * 0.06).clamp(1.5, 3.0), rc.width, rc.height);
+    if GdipAddPathString(path, wl.as_ptr(), wl.len() as i32, font.fam, font.style, font.size, &shadow_rc, font.fmt) == 0 {
+        let mut spen: *mut GpPen = ptr::null_mut();
+        if GdipCreatePen1(outline.shadow_color, outline.outline_w + 1.8, UnitPixel, &mut spen) == 0 && !spen.is_null() {
+            GdipSetPenLineJoin(spen, LineJoinRound);
+            GdipDrawPath(g, spen, path);
+            GdipDeletePen(spen);
+        }
+        let mut sbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(outline.shadow_color, &mut sbr) == 0 && !sbr.is_null() {
+            GdipFillPath(g, sbr, path);
+            GdipDeleteBrush(sbr);
+        }
+    }
+    let _ = GdipResetPath(path);
+    if GdipAddPathString(path, wl.as_ptr(), wl.len() as i32, font.fam, font.style, font.size, &rc, font.fmt) == 0 {
+        let mut open: *mut GpPen = ptr::null_mut();
+        if GdipCreatePen1(outline.outline_color, outline.outline_w, UnitPixel, &mut open) == 0 && !open.is_null() {
+            GdipSetPenLineJoin(open, LineJoinRound);
+            GdipDrawPath(g, open, path);
+            GdipDeletePen(open);
+        }
+        let mut fbr: *mut GpBrush = ptr::null_mut();
+        if GdipCreateSolidFill(outline.fg_color, &mut fbr) == 0 && !fbr.is_null() {
+            GdipFillPath(g, fbr, path);
+            GdipDeleteBrush(fbr);
+        }
+    }
+    GdipDeletePath(path);
+}
+
+pub fn is_dark_ink(argb: u32) -> bool {
+    let r = ((argb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((argb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (argb & 0xFF) as f32 / 255.0;
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.14
+}
+
+pub fn text_pill_padding(size: f32) -> (f32, f32, f32, f32) {
+    let pad_x = (size * 0.48).round().max(12.0);
+    let pad_y = (size * 0.26).round().max(7.0);
+    let radius = (size * 0.34).round().clamp(8.0, 18.0);
+    let line_h = (size * 1.24).round().max(size + 4.0);
+    (pad_x, pad_y, radius, line_h)
+}
+
+unsafe fn measure_line_width(
+    g: *mut GpGraphics,
+    line: &str,
+    font: *const GpFont,
+    fmt: *const GpStringFormat,
+) -> f32 {
+    if line.is_empty() {
+        return 0.0;
+    }
+    let wtext: Vec<u16> = line.encode_utf16().collect();
+    let layout = RectF { x: 0.0, y: 0.0, width: 10000.0, height: 1000.0 };
+    let mut bbox = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    if GdipMeasureString(
+        g,
+        wtext.as_ptr(),
+        wtext.len() as i32,
+        font,
+        &layout,
+        fmt,
+        &mut bbox,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    ) == 0
+    {
+        bbox.width.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn estimate_text_pill_bounds(pos: (f32, f32), text: &str, size: f32, editing: bool) -> RECT {
+    let (pad_x, pad_y, _, line_h) = text_pill_padding(size);
+    let max_chars = text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0);
+    let lines = text.split('\n').count().max(1) as f32;
+    let est_text_w = if editing && text.is_empty() {
+        (size * 5.2).max(132.0)
+    } else {
+        (max_chars as f32) * size * 0.78 + if editing { size * 1.6 } else { 0.0 }
+    };
+    let min_w = if editing { (size * 4.4).max(128.0) } else { size * 0.8 };
+    let w = est_text_w.max(min_w) + pad_x * 2.0;
+    let h = lines * line_h + pad_y * 2.0;
+    let x = pos.0.floor() as i32;
+    let y = pos.1.floor() as i32;
+    RECT::new(x - 16, y - 16, (pos.0 + w).ceil() as i32 + 18, (pos.1 + h).ceil() as i32 + 20)
+}
+
+unsafe fn measure_text_lines(
+    g: *mut GpGraphics,
+    font: *mut GpFont,
+    fmt: *mut GpStringFormat,
+    text: &str,
+) -> (Vec<&str>, f32) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let max_w = lines
+        .iter()
+        .map(|line| measure_line_width(g, line, font, fmt))
+        .fold(0.0f32, f32::max);
+    (lines, max_w)
+}
+
+/// Measures the bounding box `(x, y, w, h)` of a committed text annotation,
+/// matching `draw_text_pill(..., None)`.
+pub unsafe fn measure_text_pill_rect(
+    g: *mut GpGraphics,
+    pos: (f32, f32),
+    text: &str,
+    size: f32,
+) -> (f32, f32, f32, f32) {
+    if text.is_empty() {
+        return (pos.0, pos.1, 0.0, 0.0);
+    }
+    let (fam, font) = create_geist_font(size, true);
+    if font.is_null() {
+        let b = estimate_text_pill_bounds(pos, text, size, false);
+        return (
+            pos.0,
+            pos.1,
+            (b.right - b.left - 34).max(1) as f32,
+            (b.bottom - b.top - 36).max(1) as f32,
+        );
+    }
+    let fmt = create_typographic_format();
+    let (pad_x, pad_y, _, line_h) = text_pill_padding(size);
+    let (lines, content_w) = measure_text_lines(g, font, fmt, text);
+    if !fmt.is_null() {
+        GdipDeleteStringFormat(fmt);
+    }
+    GdipDeleteFont(font);
+    GdipDeleteFontFamily(fam);
+    let box_w = content_w.max(size * 0.35) + pad_x * 2.0;
+    let box_h = (lines.len().max(1) as f32) * line_h + pad_y * 2.0;
+    (pos.0, pos.1, box_w, box_h)
+}
+
+/// Renders background-free outlined Geist text for exported screenshots, with
+/// a dual-contrast dashed guide frame and placeholder while editing.
+pub unsafe fn draw_text_pill(
+    g: *mut GpGraphics,
+    pos: (f32, f32),
+    text: &str,
+    color: u32,
+    size: f32,
+    edit: Option<TextEdit>,
+) -> (f32, f32, f32, f32) {
+    let (fam, font) = create_geist_font(size, true);
+    if font.is_null() {
+        return (pos.0, pos.1, 0.0, 0.0);
+    }
+    let fmt = create_typographic_format();
+    let (pad_x, pad_y, radius, line_h) = text_pill_padding(size);
+    let (lines, mut content_w) = measure_text_lines(g, font, fmt, text);
+    let editing = edit.is_some();
+
+    let mut placeholder_fam: *mut GpFontFamily = ptr::null_mut();
+    let mut placeholder_font: *mut GpFont = ptr::null_mut();
+    if editing && text.is_empty() {
+        let (pfam, pfont) = create_geist_font((size * 0.92).max(12.0), false);
+        placeholder_fam = pfam;
+        placeholder_font = pfont;
+        if !placeholder_font.is_null() {
+            let pw = measure_line_width(g, "Type text...", placeholder_font, fmt);
+            content_w = content_w.max(pw + 8.0);
+        } else {
+            content_w = content_w.max(size * 4.8);
+        }
+    }
+
+    let min_w = if editing { (size * 3.0).max(88.0) } else { size * 0.35 };
+    let text_w = content_w.max(min_w);
+    let box_w = text_w + pad_x * 2.0 + if editing { 8.0 } else { 0.0 };
+    let box_h = (lines.len().max(1) as f32) * line_h + pad_y * 2.0;
+    let bx = pos.0;
+    let by = pos.1;
+
+    let (outline_col, shadow_col, placeholder_fg, placeholder_halo) = if is_dark_ink(color) {
+        (0xE6_FFFFFF, 0x38_FFFFFF, 0xD8_1E293B, 0xCC_FFFFFF)
+    } else {
+        (0xD8_0B0B0F, 0x44_000000, 0xE6_F8FAFC, 0xB8_000000)
+    };
+
+    if editing {
+        let frame_rc = RectF::new(bx, by, box_w, box_h);
+        stroke_round_dashed(g, frame_rc, radius, 0xB8_FFFFFF, 1.5, 0.0);
+        stroke_round_dashed(g, frame_rc, radius, 0xCC_111115, 1.5, 3.0);
+    }
+
+    // Optical cap center for Geist-Bold (winAscent=1.088, capHeight=0.710 -> 0.733*em).
+    let text_x = bx + pad_x;
+    let cap_center_offset = size * 0.733;
+    let outline_w = (size * 0.13).clamp(2.2, 5.2);
+
+    if editing && text.is_empty() && !placeholder_fam.is_null() {
+        let ph_size = (size * 0.92).max(12.0);
+        let row_center = by + pad_y + line_h * 0.5;
+        draw_outlined_geist_line(
+            g,
+            GeistLineFont { fam: placeholder_fam, style: FontStyleRegular, size: ph_size, fmt },
+            "Type text...",
+            RectF::new(text_x + 5.0, row_center - ph_size * 0.733, text_w + 24.0, line_h + 10.0),
+            TextOutline {
+                fg_color: placeholder_fg,
+                outline_color: placeholder_halo,
+                outline_w: (ph_size * 0.10).clamp(1.8, 3.5),
+                shadow_color: 0x36_000000,
+            },
+        );
+    } else if !text.is_empty() {
+        let line_font = GeistLineFont { fam, style: FontStyleBold, size, fmt };
+        let line_outline = TextOutline { fg_color: color, outline_color: outline_col, outline_w, shadow_color: shadow_col };
+        for (idx, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let row_center = by + pad_y + (idx as f32) * line_h + line_h * 0.5;
+            draw_outlined_geist_line(
+                g,
+                line_font,
+                line,
+                RectF::new(text_x, row_center - cap_center_offset, text_w + 48.0, line_h + 10.0),
+                line_outline,
+            );
+        }
+    }
+
+    if let Some(TextEdit { cursor_byte: Some(cbyte), show_caret: true }) = edit {
+        let clamped = cbyte.min(text.len());
+        let before = &text[..clamped];
+        let row = before.bytes().filter(|&b| b == b'\n').count();
+        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col_slice = &text[line_start..clamped];
+        let cx = text_x + measure_line_width(g, col_slice, font, fmt);
+        let ch = (size * 1.00).round().max(12.0);
+        let row_center = by + pad_y + (row as f32) * line_h + line_h * 0.5;
+        let cy = row_center - ch * 0.5;
+        let cw = (size * 0.08).clamp(2.2, 3.2);
+        let caret_x = if col_slice.is_empty() && text.is_empty() {
+            text_x - 1.0
+        } else {
+            cx + 2.5
+        };
+        fill_round(g, caret_x - 1.0, cy - 1.0, cw + 2.0, ch + 2.0, (cw + 2.0) * 0.5, outline_col);
+        fill_round(g, caret_x, cy, cw, ch, cw * 0.5, color);
+    }
+
+    if !placeholder_font.is_null() {
+        GdipDeleteFont(placeholder_font);
+    }
+    if !placeholder_fam.is_null() {
+        GdipDeleteFontFamily(placeholder_fam);
+    }
+    if !fmt.is_null() {
+        GdipDeleteStringFormat(fmt);
+    }
+    GdipDeleteFont(font);
+    GdipDeleteFontFamily(fam);
+
+    (bx, by, box_w, box_h)
+}
 
 #[derive(Clone)]
 pub enum Annotation {
@@ -145,21 +623,19 @@ impl DesktopCapture {
             let mut pixels = vec![0u8; byte_len];
             pixels.copy_from_slice(src_slice);
 
-            // Force opaque alpha byte on captured desktop pixels
-            for chunk in pixels.chunks_exact_mut(4) {
+            for chunk in pixels.as_chunks_mut::<4>().0 {
                 chunk[3] = 255;
             }
-            // Write normalized alpha back into full DIB as well
             let dst_full = std::slice::from_raw_parts_mut(full_bits as *mut u8, byte_len);
             dst_full.copy_from_slice(&pixels);
 
-            // Pre-compute dimmed backdrop for flicker-free overlay rendering across 3 monitors
+            // Pre-compute dimmed backdrop for flicker-free overlay rendering across multi-monitor setups
             let mut dim_bits: *mut c_void = ptr::null_mut();
             let hbmp_dim = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut dim_bits, 0, 0);
             if hbmp_dim != 0 && !dim_bits.is_null() {
                 let dst_dim = std::slice::from_raw_parts_mut(dim_bits as *mut u8, byte_len);
-                for (d, s) in dst_dim.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
-                    // Multiply RGB by ~0.48 (shift-based, very fast even on triple 4K)
+                for (d, s) in dst_dim.as_chunks_mut::<4>().0.iter_mut().zip(pixels.as_chunks::<4>().0.iter()) {
+                    // Scale RGB to ~0.48 using integer math for speed on large virtual desktops
                     d[0] = (s[0] as u16 * 122 / 256) as u8;
                     d[1] = (s[1] as u16 * 122 / 256) as u8;
                     d[2] = (s[2] as u16 * 122 / 256) as u8;
@@ -227,8 +703,7 @@ impl DesktopCapture {
             }
         }
 
-        // Ensure opaque alpha on final output
-        for chunk in out.chunks_exact_mut(4) {
+        for chunk in out.as_chunks_mut::<4>().0 {
             chunk[3] = 255;
         }
         Ok((out, w, h))
@@ -287,8 +762,10 @@ pub unsafe fn render_annotations(g: *mut GpGraphics, annotations: &[Annotation],
                 if GdipCreatePen1(*color, *width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
                     GdipSetPenStartCap(pen, LineCapRound);
                     let mut cap: *mut GpAdjustableArrowCap = ptr::null_mut();
-                    let cap_size = (*width * 1.9).max(5.5);
-                    if GdipCreateAdjustableArrowCap(cap_size, cap_size * 0.78, 1, &mut cap) == 0 && !cap.is_null() {
+                    // AdjustableArrowCap units are multiples of pen width
+                    let cap_len = (4.2 - *width * 0.05).clamp(3.0, 4.4);
+                    let cap_w = cap_len * 0.80;
+                    if GdipCreateAdjustableArrowCap(cap_len, cap_w, 1, &mut cap) == 0 && !cap.is_null() {
                         GdipSetPenCustomEndCap(pen, cap);
                         GdipDeleteCustomLineCap(cap);
                     }
@@ -314,35 +791,7 @@ pub unsafe fn render_annotations(g: *mut GpGraphics, annotations: &[Annotation],
                 if text.is_empty() {
                     continue;
                 }
-                let fam_name = wide("Segoe UI");
-                let mut fam: *mut GpFontFamily = ptr::null_mut();
-                if GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null(), &mut fam) == 0 && !fam.is_null() {
-                    let mut font: *mut GpFont = ptr::null_mut();
-                    if GdipCreateFont(fam, *size, FontStyleBold, UnitPixel, &mut font) == 0 && !font.is_null() {
-                        let mut brush: *mut GpBrush = ptr::null_mut();
-                        if GdipCreateSolidFill(*color, &mut brush) == 0 && !brush.is_null() {
-                            let wtext: Vec<u16> = text.encode_utf16().collect();
-                            let rect = RectF {
-                                x: pos.0 + ox,
-                                y: pos.1 + oy,
-                                width: 4000.0,
-                                height: 2000.0,
-                            };
-                            GdipDrawString(
-                                g,
-                                wtext.as_ptr(),
-                                wtext.len() as i32,
-                                font,
-                                &rect,
-                                ptr::null(),
-                                brush,
-                            );
-                            GdipDeleteBrush(brush);
-                        }
-                        GdipDeleteFont(font);
-                    }
-                    GdipDeleteFontFamily(fam);
-                }
+                draw_text_pill(g, (pos.0 + ox, pos.1 + oy), text, *color, *size, None);
             }
         }
     }

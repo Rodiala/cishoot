@@ -7,9 +7,13 @@ mod options;
 mod overlay;
 mod win32;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::fs;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use config::{format_hotkey, load_config, save_config, Config};
 use overlay::CaptureOptions;
@@ -18,8 +22,18 @@ use win32::*;
 const MAIN_CLASS: &str = "Cishoot.Main";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_NAME: &str = "Cishoot";
+const TASK_NAME: &str = "Cishoot";
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
+const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
+const WM_KEYUP_U: usize = WM_KEYUP as usize;
+const WM_SYSKEYUP_U: usize = WM_SYSKEYUP as usize;
+
+static HK_ENABLED: AtomicBool = AtomicBool::new(false);
+static HK_MODS: AtomicU32 = AtomicU32::new(0);
+static HK_VK: AtomicU32 = AtomicU32::new(0);
+static HK_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static HK_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 const IDM_CAPTURE: usize = 1001;
 const IDM_OPTIONS: usize = 1002;
@@ -27,12 +41,20 @@ const IDM_EXIT: usize = 1099;
 
 thread_local! {
     static CONFIG: RefCell<Config> = RefCell::new(Config::default());
+    static MAIN_HWND: Cell<HWND> = const { Cell::new(0) };
+    static TRAY_ICON: Cell<HICON> = const { Cell::new(0) };
+    static HINSTANCE_GLOBAL: Cell<HINSTANCE> = const { Cell::new(0) };
+    static KB_HOOK: Cell<isize> = const { Cell::new(0) };
 }
 
-static mut MAIN_HWND: HWND = 0;
-static mut TRAY_ICON: HICON = 0;
-static mut HINSTANCE_GLOBAL: HINSTANCE = 0;
-static mut KB_HOOK: isize = 0;
+fn main_hwnd() -> HWND { MAIN_HWND.with(|c| c.get()) }
+fn set_main_hwnd(v: HWND) { MAIN_HWND.with(|c| c.set(v)); }
+fn tray_icon() -> HICON { TRAY_ICON.with(|c| c.get()) }
+fn set_tray_icon(v: HICON) { TRAY_ICON.with(|c| c.set(v)); }
+fn app_hinst() -> HINSTANCE { HINSTANCE_GLOBAL.with(|c| c.get()) }
+fn set_app_hinst(v: HINSTANCE) { HINSTANCE_GLOBAL.with(|c| c.set(v)); }
+fn kb_hook() -> isize { KB_HOOK.with(|c| c.get()) }
+fn set_kb_hook(v: isize) { KB_HOOK.with(|c| c.set(v)); }
 
 fn get_config() -> Config {
     CONFIG.with(|c| c.borrow().clone())
@@ -42,11 +64,17 @@ fn set_config(cfg: Config) {
     CONFIG.with(|c| *c.borrow_mut() = cfg);
 }
 
+fn persist_config(cfg: &Config) {
+    if let Err(err) = save_config(cfg) {
+        notify_balloon_raw("Cishoot config error".into(), err, NIIF_WARNING);
+    }
+}
+
 fn on_selection_saved(rect: RECT) {
     let mut cfg = get_config();
     cfg.last_sel = Some(rect);
     if cfg.keep_selection {
-        save_config(&cfg);
+        persist_config(&cfg);
     }
     set_config(cfg);
 }
@@ -54,7 +82,28 @@ fn on_selection_saved(rect: RECT) {
 fn on_color_changed(color: u32) {
     let mut cfg = get_config();
     cfg.draw_color = color;
-    save_config(&cfg);
+    persist_config(&cfg);
+    set_config(cfg);
+}
+
+fn on_text_size_changed(size: u32) {
+    let mut cfg = get_config();
+    cfg.text_size = size.clamp(config::MIN_TEXT_SIZE, config::MAX_TEXT_SIZE);
+    persist_config(&cfg);
+    set_config(cfg);
+}
+
+fn on_stroke_size_changed(size: u32) {
+    let mut cfg = get_config();
+    cfg.stroke_size = size.clamp(config::MIN_STROKE_SIZE, config::MAX_STROKE_SIZE);
+    persist_config(&cfg);
+    set_config(cfg);
+}
+
+fn on_marker_size_changed(size: u32) {
+    let mut cfg = get_config();
+    cfg.marker_size = size.clamp(config::MIN_MARKER_SIZE, config::MAX_MARKER_SIZE);
+    persist_config(&cfg);
     set_config(cfg);
 }
 
@@ -66,7 +115,27 @@ fn exe_path() -> String {
     }
 }
 
-fn autostart_enabled() -> bool {
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut tok: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok == 0 {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevated as *mut u32) as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(tok);
+        ok != 0 && elevated != 0
+    }
+}
+
+fn run_key_enabled() -> bool {
     unsafe {
         let sub = wide(RUN_KEY);
         let name = wide(APP_NAME);
@@ -89,7 +158,7 @@ fn autostart_enabled() -> bool {
     }
 }
 
-fn set_autostart(on: bool) {
+fn set_run_key(on: bool) {
     unsafe {
         let sub = wide(RUN_KEY);
         let name = wide(APP_NAME);
@@ -123,6 +192,94 @@ fn set_autostart(on: bool) {
             RegDeleteValueW(hkey, name.as_ptr());
         }
         RegCloseKey(hkey);
+    }
+}
+
+fn schtask_exists() -> bool {
+    Command::new("schtasks")
+        .args(["/Query", "/TN", TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn set_elevated_logon_task(on: bool) -> bool {
+    if !on {
+        return Command::new("schtasks")
+            .args(["/Delete", "/TN", TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    let exe = xml_escape(&exe_path());
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+    <Enabled>true</Enabled>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec><Command>{exe}</Command></Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    );
+    let tmp = std::env::temp_dir().join("cishoot_task.xml");
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if fs::write(&tmp, bytes).is_err() {
+        return false;
+    }
+    let ok = Command::new("schtasks")
+        .args(["/Create", "/TN", TASK_NAME, "/XML", &tmp.to_string_lossy(), "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = fs::remove_file(&tmp);
+    ok
+}
+
+fn autostart_enabled() -> bool {
+    schtask_exists() || run_key_enabled()
+}
+
+fn set_autostart(on: bool, prioritize: bool) {
+    if on {
+        if prioritize && is_process_elevated() && set_elevated_logon_task(true) {
+            set_run_key(false);
+        } else {
+            let _ = set_elevated_logon_task(false);
+            set_run_key(true);
+        }
+    } else {
+        let _ = set_elevated_logon_task(false);
+        set_run_key(false);
     }
 }
 
@@ -205,7 +362,7 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON, cfg: &Config) {
 unsafe fn update_tray_tip(cfg: &Config) {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = MAIN_HWND;
+    nid.hWnd = main_hwnd();
     nid.uID = TRAY_ID;
     nid.uFlags = NIF_TIP;
     copy_wide_into(&mut nid.szTip, &tray_tip_text(cfg));
@@ -224,12 +381,13 @@ pub fn notify_balloon(title: String, body: String, flags: u32) {
 
 fn notify_balloon_raw(title: String, body: String, flags: u32) {
     unsafe {
-        if MAIN_HWND == 0 {
+        let hwnd = main_hwnd();
+        if hwnd == 0 {
             return;
         }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = MAIN_HWND;
+        nid.hWnd = hwnd;
         nid.uID = TRAY_ID;
         nid.uFlags = NIF_INFO;
         nid.dwInfoFlags = flags;
@@ -247,70 +405,136 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+fn hotkey_should_capture(
+    enabled: bool,
+    hk_mods: u32,
+    hk_vk: u32,
+    recording: bool,
+    overlay_open: bool,
+    vk: u32,
+    mods: u32,
+) -> bool {
+    enabled && !recording && !overlay_open && vk == hk_vk && (mods & MOD_MASK) == (hk_mods & MOD_MASK)
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
+    if code >= 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        let cfg = get_config();
-        if cfg.hotkey_enabled && kb.vkCode == cfg.hotkey_vk {
-            let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-            let alt = (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
-            let shift = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-            let win = (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0;
+        let enabled = HK_ENABLED.load(Ordering::Relaxed);
+        let hk_vk = HK_VK.load(Ordering::Relaxed);
+        let hk_mods = HK_MODS.load(Ordering::Relaxed);
+
+        if wparam == WM_KEYUP_U || wparam == WM_SYSKEYUP_U {
+            if kb.vkCode == hk_vk && HK_SWALLOWED.swap(false, Ordering::Relaxed) {
+                return 1;
+            }
+        } else if (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize)
+            && enabled
+            && kb.vkCode == hk_vk
+        {
             let mut mods = 0u32;
-            if ctrl { mods |= MOD_CONTROL; }
-            if alt { mods |= MOD_ALT; }
-            if shift { mods |= MOD_SHIFT; }
-            if win { mods |= MOD_WIN; }
-            if mods == (cfg.hotkey_mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) {
-                if MAIN_HWND != 0 && !overlay::is_overlay_open() {
-                    PostMessageW(MAIN_HWND, WM_APP_CAPTURE, 0, 0);
-                    return 1;
-                }
+            if (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
+            if (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
+            if (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
+            if (GetAsyncKeyState(VK_LWIN) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RWIN) as u16 & 0x8000) != 0
+            {
+                mods |= MOD_WIN;
+            }
+            let hwnd = main_hwnd();
+            if hwnd != 0
+                && hotkey_should_capture(
+                    enabled,
+                    hk_mods,
+                    hk_vk,
+                    options::is_recording_hotkey(),
+                    overlay::is_overlay_open(),
+                    kb.vkCode,
+                    mods,
+                )
+            {
+                HK_SWALLOWED.store(true, Ordering::Relaxed);
+                PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
+                return 1;
             }
         }
     }
-    CallNextHookEx(KB_HOOK, code, wparam, lparam)
+    CallNextHookEx(kb_hook(), code, wparam, lparam)
 }
 
 unsafe fn apply_hotkey(hwnd: HWND, cfg: &Config) -> bool {
     UnregisterHotKey(hwnd, HOTKEY_ID);
-    if KB_HOOK != 0 {
-        UnhookWindowsHookEx(KB_HOOK);
-        KB_HOOK = 0;
+    let prev_hook = kb_hook();
+    if prev_hook != 0 {
+        UnhookWindowsHookEx(prev_hook);
+        set_kb_hook(0);
     }
+    HK_SWALLOWED.store(false, Ordering::Relaxed);
+    HK_ENABLED.store(cfg.hotkey_enabled, Ordering::Relaxed);
+    HK_MODS.store(cfg.hotkey_mods & MOD_MASK, Ordering::Relaxed);
+    HK_VK.store(cfg.hotkey_vk, Ordering::Relaxed);
+    HK_PRIORITIZE.store(cfg.prioritize_screenshot, Ordering::Relaxed);
     if !cfg.hotkey_enabled {
         return true;
     }
-    KB_HOOK = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, HINSTANCE_GLOBAL, 0);
-    let reg_ok = RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk) != 0;
-    reg_ok || KB_HOOK != 0
+    // Low-level hook runs before RegisterHotKey and eats the key so no app can steal priority
+    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0);
+    set_kb_hook(hook);
+    let reg_ok = if !options::is_recording_hotkey() {
+        RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk) != 0
+    } else {
+        true
+    };
+    reg_ok || hook != 0
+}
+
+fn on_recording_changed(recording: bool) {
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd == 0 || !HK_PRIORITIZE.load(Ordering::Relaxed) {
+            return;
+        }
+        let cfg = get_config();
+        if recording {
+            // Only release RegisterHotKey while recording; KB_HOOK stays active & passes through
+            UnregisterHotKey(hwnd, HOTKEY_ID);
+        } else if cfg.hotkey_enabled {
+            let _ = RegisterHotKey(hwnd, HOTKEY_ID, cfg.hotkey_mods | MOD_NOREPEAT, cfg.hotkey_vk);
+            if kb_hook() == 0 {
+                set_kb_hook(SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, app_hinst(), 0));
+            }
+        }
+    }
 }
 
 fn on_options_closed() {
     unsafe {
-        if MAIN_HWND != 0 {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
             let cfg = get_config();
-            let _ = apply_hotkey(MAIN_HWND, &cfg);
+            let _ = apply_hotkey(hwnd, &cfg);
         }
     }
 }
 
 fn on_options_applied(mut new_cfg: Config, autostart: bool) {
     unsafe {
+        let hwnd = main_hwnd();
         let old_cfg = get_config();
-        set_autostart(autostart);
+        let prio_changed = old_cfg.prioritize_screenshot != new_cfg.prioritize_screenshot;
+        set_autostart(autostart, new_cfg.prioritize_screenshot);
+        HK_PRIORITIZE.store(new_cfg.prioritize_screenshot, Ordering::Relaxed);
 
         let hk_changed = old_cfg.hotkey_enabled != new_cfg.hotkey_enabled
             || old_cfg.hotkey_mods != new_cfg.hotkey_mods
             || old_cfg.hotkey_vk != new_cfg.hotkey_vk;
 
-        if hk_changed && !apply_hotkey(MAIN_HWND, &new_cfg) {
+        if hk_changed && !apply_hotkey(hwnd, &new_cfg) {
             let conflict_name = format_hotkey(new_cfg.hotkey_mods, new_cfg.hotkey_vk);
             new_cfg.hotkey_enabled = old_cfg.hotkey_enabled;
             new_cfg.hotkey_mods = old_cfg.hotkey_mods;
             new_cfg.hotkey_vk = old_cfg.hotkey_vk;
-            let _ = apply_hotkey(MAIN_HWND, &new_cfg);
+            let _ = apply_hotkey(hwnd, &new_cfg);
             notify_balloon_raw(
                 "Cishoot hotkey conflict".into(),
                 format!(
@@ -321,9 +545,34 @@ fn on_options_applied(mut new_cfg: Config, autostart: bool) {
             );
         }
 
-        save_config(&new_cfg);
+        let need_elevate = prio_changed && new_cfg.prioritize_screenshot && !is_process_elevated();
+        let dropped_prio = prio_changed && !new_cfg.prioritize_screenshot && is_process_elevated();
+
+        persist_config(&new_cfg);
         update_tray_tip(&new_cfg);
         set_config(new_cfg);
+
+        if need_elevate {
+            let verb = wide("runas");
+            let file = wide(&exe_path());
+            let args = wide("--no-elevate --restart");
+            let rc = ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), args.as_ptr(), ptr::null(), SW_SHOW);
+            if rc > 32 {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                notify_balloon_raw(
+                    "Cishoot restart needed".into(),
+                    "Prioritize screenshot saved. Restart Cishoot as administrator to cover Task Manager.".into(),
+                    NIIF_WARNING,
+                );
+            }
+        } else if dropped_prio {
+            notify_balloon_raw(
+                "Prioritize screenshot off".into(),
+                "Elevated startup removed. Restart Cishoot to drop administrator access.".into(),
+                NIIF_INFO,
+            );
+        }
     }
 }
 
@@ -339,10 +588,16 @@ unsafe fn start_capture(hwnd: HWND) {
         jpeg_quality: 100,
         save_dir: cfg.save_dir.clone(),
         draw_color: cfg.draw_color,
+        text_size: cfg.text_size,
+        stroke_size: cfg.stroke_size,
+        marker_size: cfg.marker_size,
         on_selection_saved,
         on_color_changed,
+        on_text_size_changed,
+        on_stroke_size_changed,
+        on_marker_size_changed,
     };
-    overlay::start_capture_overlay(HINSTANCE_GLOBAL, hwnd, opts, notify_balloon);
+    overlay::start_capture_overlay(app_hinst(), hwnd, opts, notify_balloon);
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
@@ -383,18 +638,23 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             PostMessageW(hwnd, WM_APP_CAPTURE, 0, 0);
         }
         IDM_OPTIONS => {
-            // Suspend global hotkey while Options is open so hotkey recorder can capture it
-            UnregisterHotKey(hwnd, HOTKEY_ID);
-            if KB_HOOK != 0 {
-                UnhookWindowsHookEx(KB_HOOK);
-                KB_HOOK = 0;
+            let cfg = get_config();
+            if !cfg.prioritize_screenshot {
+                // Suspend global hotkey while Options is open when priority mode is off
+                UnregisterHotKey(hwnd, HOTKEY_ID);
+                let prev_hook = kb_hook();
+                if prev_hook != 0 {
+                    UnhookWindowsHookEx(prev_hook);
+                    set_kb_hook(0);
+                }
             }
             options::show_options_dialog(
-                HINSTANCE_GLOBAL,
+                app_hinst(),
                 hwnd,
-                get_config(),
+                cfg,
                 autostart_enabled(),
                 on_options_applied,
+                on_recording_changed,
                 on_options_closed,
             );
         }
@@ -408,7 +668,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            if wparam as i32 == HOTKEY_ID {
+            if wparam as i32 == HOTKEY_ID && !options::is_recording_hotkey() {
                 start_capture(hwnd);
             }
             0
@@ -432,14 +692,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DESTROY => {
             UnregisterHotKey(hwnd, HOTKEY_ID);
-            if KB_HOOK != 0 {
-                UnhookWindowsHookEx(KB_HOOK);
-                KB_HOOK = 0;
+            let prev_hook = kb_hook();
+            if prev_hook != 0 {
+                UnhookWindowsHookEx(prev_hook);
+                set_kb_hook(0);
             }
             remove_tray_icon(hwnd);
-            if TRAY_ICON != 0 {
-                DestroyIcon(TRAY_ICON);
-                TRAY_ICON = 0;
+            let icon = tray_icon();
+            if icon != 0 {
+                DestroyIcon(icon);
+                set_tray_icon(0);
             }
             PostQuitMessage(0);
             0
@@ -471,36 +733,36 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         Annotation::Pen {
             points: vec![(10.0, 10.0), (40.0, 30.0), (70.0, 20.0)],
             color: 0xFFFF_3B30,
-            width: 3.0,
+            width: 6.0,
         },
         Annotation::Marker {
-            points: vec![(20.0, 50.0), (140.0, 50.0)],
+            points: vec![(20.0, 52.0), (140.0, 52.0)],
             color: 0xFFFF_CC00,
-            width: 14.0,
+            width: 28.0,
         },
         Annotation::Line {
-            start: (10.0, 80.0),
-            end: (120.0, 110.0),
+            start: (10.0, 88.0),
+            end: (120.0, 116.0),
             color: 0xFF34_C759,
-            width: 3.0,
+            width: 6.0,
         },
         Annotation::Arrow {
-            start: (130.0, 20.0),
-            end: (250.0, 90.0),
+            start: (130.0, 24.0),
+            end: (265.0, 92.0),
             color: 0xFF00_7AFF,
-            width: 3.5,
+            width: 6.0,
         },
         Annotation::Rect {
-            start: (150.0, 110.0),
-            end: (280.0, 180.0),
+            start: (150.0, 114.0),
+            end: (292.0, 184.0),
             color: 0xFFAF_52DE,
-            width: 2.5,
+            width: 6.0,
         },
         Annotation::Text {
-            pos: (20.0, 140.0),
+            pos: (20.0, 130.0),
             text: "Cishoot OK".into(),
             color: 0xFFFF_FFFF,
-            size: 18.0,
+            size: 28.0,
         },
     ];
 
@@ -579,6 +841,174 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         ));
     }
 
+    {
+        let pw = 680i32;
+        let ph = 320i32;
+        let mut preview_bgra = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            for x in 0..pw {
+                let idx = ((y * pw + x) * 4) as usize;
+                let checker = ((x / 20) + (y / 20)) % 2 == 0;
+                let base: u8 = if y < ph / 2 {
+                    if checker { 236 } else { 218 }
+                } else if checker {
+                    44
+                } else {
+                    62
+                };
+                preview_bgra[idx] = base;
+                preview_bgra[idx + 1] = base;
+                preview_bgra[idx + 2] = base;
+                preview_bgra[idx + 3] = 255;
+            }
+        }
+        unsafe {
+            let mut bmp: *mut GpBitmap = ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                pw,
+                ph,
+                pw * 4,
+                PixelFormat32bppARGB,
+                preview_bgra.as_mut_ptr(),
+                &mut bmp,
+            ) == 0
+                && !bmp.is_null()
+            {
+                let mut g: *mut GpGraphics = ptr::null_mut();
+                if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+                    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                    GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+                    let drawn_rc = crate::capture::draw_text_pill(g, (28.0, 24.0), "Outlined text", 0xFFFF_3B30, 28.0, None);
+                    let measured_rc = crate::capture::measure_text_pill_rect(g, (28.0, 24.0), "Outlined text", 28.0);
+                    let diff = (drawn_rc.0 - measured_rc.0).abs()
+                        + (drawn_rc.1 - measured_rc.1).abs()
+                        + (drawn_rc.2 - measured_rc.2).abs()
+                        + (drawn_rc.3 - measured_rc.3).abs();
+                    if diff > 0.01 {
+                        return Err(format!("TEXT_BOUNDS_MISMATCH: drawn={:?} measured={:?}", drawn_rc, measured_rc));
+                    }
+                    lines.push(format!("TEXT_BOUNDS_MATCH OK: {:?}", measured_rc));
+                    let caret_start = Some(crate::capture::TextEdit { cursor_byte: Some(0), show_caret: true });
+                    let caret_end = Some(crate::capture::TextEdit { cursor_byte: Some(21), show_caret: true });
+                    crate::capture::draw_text_pill(g, (28.0, 92.0), "Black ink outline", 0xFF1C_1C1E, 24.0, None);
+                    crate::capture::draw_text_pill(g, (380.0, 24.0), "", 0xFFFF_3B30, 28.0, caret_start);
+                    crate::capture::draw_text_pill(g, (28.0, 180.0), "", 0xFFFF_CC00, 28.0, caret_start);
+                    crate::capture::draw_text_pill(g, (290.0, 180.0), "Line 1\nLine 2 editing", 0xFF32_ADE6, 26.0, caret_end);
+                    let arrow_demo = [
+                        Annotation::Arrow { start: (500.0, 196.0), end: (648.0, 248.0), color: 0xFF00_7AFF, width: 6.0 },
+                        Annotation::Rect { start: (500.0, 262.0), end: (640.0, 304.0), color: 0xFF34_C759, width: 6.0 },
+                    ];
+                    crate::capture::render_annotations(g, &arrow_demo, 0.0, 0.0);
+                    GdipDeleteGraphics(g);
+                }
+                GdipDisposeImage(bmp);
+            }
+        }
+        let prev_path = std::env::temp_dir().join("cishoot_text_preview.png");
+        save_bgra_to_file_with_quality(&preview_bgra, pw, ph, &prev_path.to_string_lossy(), 100)?;
+        lines.push(format!("TEXT_PREVIEW OK: {}", prev_path.to_string_lossy()));
+    }
+
+    {
+        let pw = 860i32;
+        let ph = 280i32;
+        let mut tt_bgra = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            for x in 0..pw {
+                let idx = ((y * pw + x) * 4) as usize;
+                let base: u8 = if y < ph / 2 { 242 } else { 36 };
+                tt_bgra[idx] = base;
+                tt_bgra[idx + 1] = base;
+                tt_bgra[idx + 2] = base;
+                tt_bgra[idx + 3] = 255;
+            }
+        }
+        unsafe {
+            let mut bmp: *mut GpBitmap = ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                pw,
+                ph,
+                pw * 4,
+                PixelFormat32bppARGB,
+                tt_bgra.as_mut_ptr(),
+                &mut bmp,
+            ) == 0
+                && !bmp.is_null()
+            {
+                let mut g: *mut GpGraphics = ptr::null_mut();
+                if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+                    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                    let (fam, font) = crate::capture::create_geist_font(17.0, true);
+                    let mut key_font: *mut GpFont = ptr::null_mut();
+                    if !fam.is_null() {
+                        let _ = GdipCreateFont(fam, 14.0, FontStyleBold, UnitPixel, &mut key_font);
+                    }
+                    let fmt = crate::capture::create_typographic_format();
+                    if !fmt.is_null() {
+                        GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
+                        GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+                    }
+                    let row_a = [
+                        crate::overlay::TooltipSpec { label: "Copy", keys: &["Ctrl", "C"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Save", keys: &["Ctrl", "S"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Close", keys: &["Esc"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Undo", keys: &["Ctrl", "Z"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Rectangle", keys: &[], swatch: None },
+                    ];
+                    let row_b = [
+                        crate::overlay::TooltipSpec { label: "Decrease size", keys: &["Ctrl", "−"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Increase size", keys: &["Ctrl", "+"], swatch: None },
+                        crate::overlay::TooltipSpec { label: "Color", keys: &[], swatch: Some(0xFFFF_3B30) },
+                        crate::overlay::TooltipSpec { label: "White", keys: &[], swatch: Some(0xFFFF_FFFF) },
+                    ];
+                    let tt_fonts = crate::overlay::TooltipFonts { label: font, key: key_font, fmt };
+                    let draw_row = |specs: &[crate::overlay::TooltipSpec], y: i32, hint: i32| {
+                        let mut x = 24;
+                        for &spec in specs {
+                            let (tw, th) = crate::overlay::measure_tooltip_on_graphics(g, font, key_font, fmt, spec, hint);
+                            crate::overlay::draw_tooltip_pill(g, tt_fonts, RECT::new(x, y, x + tw, y + th), spec, 1.0, hint);
+                            x += tw + 16;
+                        }
+                    };
+                    draw_row(&row_a, 24, TextRenderingHintAntiAliasGridFit);
+                    draw_row(&row_b, 80, TextRenderingHintAntiAliasGridFit);
+                    draw_row(&row_a, 164, TextRenderingHintAntiAliasGridFit);
+                    draw_row(&row_b, 220, TextRenderingHintAntiAliasGridFit);
+                    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
+                    if !key_font.is_null() { GdipDeleteFont(key_font); }
+                    if !font.is_null() { GdipDeleteFont(font); }
+                    if !fam.is_null() { GdipDeleteFontFamily(fam); }
+                    GdipDeleteGraphics(g);
+                }
+                GdipDisposeImage(bmp);
+            }
+        }
+        let tt_path = std::env::temp_dir().join("cishoot_tooltip_preview.png");
+        save_bgra_to_file_with_quality(&tt_bgra, pw, ph, &tt_path.to_string_lossy(), 100)?;
+        lines.push(format!("TOOLTIP_PREVIEW OK: {}", tt_path.to_string_lossy()));
+    }
+
+    {
+        let preview_cfg = Config {
+            show_notifications: true,
+            keep_selection: false,
+            capture_cursor: false,
+            prioritize_screenshot: false,
+            hotkey_enabled: true,
+            hotkey_mods: 0,
+            hotkey_vk: VK_F1,
+            save_format: config::SaveFormat::Png,
+            save_dir: r"C:\Users\User\Pictures\Cishot".into(),
+            ..Default::default()
+        };
+        let opt_path = std::env::temp_dir().join("cishoot_options_preview.png");
+        options::render_options_preview(&opt_path.to_string_lossy(), &preview_cfg, true, false, false, 1.25)?;
+        lines.push(format!("OPTIONS_PREVIEW OK: {}", opt_path.to_string_lossy()));
+        let opt_info_path = std::env::temp_dir().join("cishoot_options_info_preview.png");
+        options::render_options_preview(&opt_info_path.to_string_lossy(), &preview_cfg, true, true, false, 1.25)?;
+        lines.push(format!("OPTIONS_INFO_PREVIEW OK: {}", opt_info_path.to_string_lossy()));
+    }
+
     lines.push(format!(
         "HOTKEY_FORMAT OK: F1='{}' CSS='{}'",
         format_hotkey(0, VK_F1),
@@ -590,7 +1020,21 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
 
 fn main() {
     let selftest = std::env::args().any(|a| a == "--selftest");
+    let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+    let restart = std::env::args().any(|a| a == "--restart");
+    let cfg = if selftest { Config::default() } else { load_config() };
     unsafe {
+        // Self-elevate only when "Prioritize screenshot" is enabled
+        if !selftest && !no_elevate && cfg.prioritize_screenshot && !is_process_elevated() {
+            let verb = wide("runas");
+            let file = wide(&exe_path());
+            let args = wide("--no-elevate");
+            let rc = ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), args.as_ptr(), ptr::null(), SW_SHOW);
+            if rc > 32 {
+                return;
+            }
+        }
+
         // Per-Monitor DPI Awareness V2 for crisp 1:1 pixels across mixed-DPI 3-monitor setups
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -598,11 +1042,25 @@ fn main() {
         let hr_com = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
         let com_init_ok = hr_com == 0 || hr_com == 1;
 
-        // Single-instance guard (skip during --selftest so tests run cleanly anytime)
+        // Single-instance guard (skip during --selftest; wait briefly on --restart)
         let _mutex = if !selftest {
             let mutex_name = wide("Local\\CishootSingleInstance");
-            let m = CreateMutexW(ptr::null(), 1, mutex_name.as_ptr());
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let mut m = 0;
+            let attempts = if restart { 30 } else { 1 };
+            for i in 0..attempts {
+                m = CreateMutexW(ptr::null(), 1, mutex_name.as_ptr());
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    break;
+                }
+                if m != 0 {
+                    CloseHandle(m);
+                    m = 0;
+                }
+                if i + 1 < attempts {
+                    Sleep(100);
+                }
+            }
+            if m == 0 {
                 if com_init_ok {
                     CoUninitialize();
                 }
@@ -613,7 +1071,6 @@ fn main() {
             0
         };
 
-        // Start GDI+
         let gdi_in = GdiplusStartupInput {
             GdiplusVersion: 1,
             DebugEventCallback: ptr::null(),
@@ -629,7 +1086,7 @@ fn main() {
         }
 
         let hinst = GetModuleHandleW(ptr::null());
-        HINSTANCE_GLOBAL = hinst;
+        set_app_hinst(hinst);
 
         let cname = wide(MAIN_CLASS);
         let wc = WNDCLASSEXW {
@@ -666,7 +1123,7 @@ fn main() {
             }
             return;
         }
-        MAIN_HWND = hwnd;
+        set_main_hwnd(hwnd);
 
         if selftest {
             let log_path = std::env::temp_dir().join("cishoot_selftest.log");
@@ -681,6 +1138,7 @@ fn main() {
                 }
             };
             DestroyWindow(hwnd);
+            capture::shutdown_fonts();
             GdiplusShutdown(gdi_token);
             if com_init_ok {
                 CoUninitialize();
@@ -688,13 +1146,18 @@ fn main() {
             std::process::exit(code);
         }
 
-        let cfg = load_config();
-        set_config(cfg.clone());
-        TRAY_ICON = options::create_app_icon(32);
-        if TRAY_ICON == 0 {
-            TRAY_ICON = create_tray_icon();
+        // Upgrade legacy HKCU\...\Run autostart entry when Prioritize screenshot is enabled
+        if cfg.prioritize_screenshot && is_process_elevated() && run_key_enabled() && !schtask_exists() {
+            set_autostart(true, true);
         }
-        add_tray_icon(hwnd, TRAY_ICON, &cfg);
+
+        set_config(cfg.clone());
+        let mut icon = options::create_app_icon(32);
+        if icon == 0 {
+            icon = create_tray_icon();
+        }
+        set_tray_icon(icon);
+        add_tray_icon(hwnd, icon, &cfg);
 
         if cfg.hotkey_enabled {
             let ok = apply_hotkey(hwnd, &cfg);
@@ -720,9 +1183,29 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        capture::shutdown_fonts();
         GdiplusShutdown(gdi_token);
         if com_init_ok {
             CoUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_priority_rules_cover_options_recording_and_overlay() {
+        // Fires even when Options window is open (recording=false)
+        assert!(hotkey_should_capture(true, 0, VK_F1, false, false, VK_F1, 0));
+        // Yields only while recording a new shortcut in Options
+        assert!(!hotkey_should_capture(true, 0, VK_F1, true, false, VK_F1, 0));
+        // Ignores while overlay is already open
+        assert!(!hotkey_should_capture(true, 0, VK_F1, false, true, VK_F1, 0));
+        // Requires exact modifiers
+        assert!(!hotkey_should_capture(true, 0, VK_F1, false, false, VK_F1, MOD_CONTROL));
+        // Disabled hotkey does not fire
+        assert!(!hotkey_should_capture(false, 0, VK_F1, false, false, VK_F1, 0));
     }
 }

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Cishoot</title>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#D9462B"/>
+  <path fill="#F5F2EA" d="M 148 56 L 192 56 Q 200 56 200 64 L 200 192 Q 200 200 192 200 L 64 200 Q 56 200 56 192 L 56 148 Q 56 140 64 140 L 140 140 L 140 64 Q 140 56 148 56 Z"/>
+  <rect x="56" y="56" width="60" height="60" rx="10" fill="#141418"/>
+</svg>

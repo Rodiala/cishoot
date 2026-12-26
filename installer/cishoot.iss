@@ -1,6 +1,6 @@
 #define MyAppName "Cishoot"
-#define MyAppVersion "0.1.0"
-#define MyAppPublisher "rodoelinah"
+#define MyAppVersion "0.2.0"
+#define MyAppPublisher "Rodiala"
 #define MyAppExeName "cishoot.exe"
 
 [Setup]

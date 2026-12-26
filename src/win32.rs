@@ -29,6 +29,7 @@ pub type GpPath = c_void;
 pub type GpImage = c_void;
 pub type GpPen = c_void;
 pub type GpBrush = c_void;
+pub type GpFontCollection = c_void;
 pub type GpFontFamily = c_void;
 pub type GpFont = c_void;
 pub type GpStringFormat = c_void;
@@ -63,6 +64,7 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_HOTKEY: u32 = 0x0312;
 pub const WM_USER: u32 = 0x0400;
 pub const WM_APP: u32 = 0x8000;
@@ -207,10 +209,19 @@ pub const VK_LCONTROL: u32 = 0xA2;
 pub const VK_RCONTROL: u32 = 0xA3;
 pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RMENU: u32 = 0xA5;
+pub const VK_END: usize = 0x23;
+pub const VK_HOME: usize = 0x24;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_RIGHT: usize = 0x27;
 pub const VK_DELETE: u32 = 0x2E;
 pub const VK_C: usize = 0x43;
 pub const VK_S: u32 = 0x53;
+pub const VK_V: usize = 0x56;
 pub const VK_Z: usize = 0x5A;
+pub const VK_OEM_PLUS: usize = 0xBB;
+pub const VK_OEM_MINUS: usize = 0xBD;
+pub const VK_ADD: usize = 0x6B;
+pub const VK_SUBTRACT: usize = 0x6D;
 pub const VK_F1: u32 = 0x70;
 pub const VK_F2: u32 = 0x71;
 
@@ -224,6 +235,7 @@ pub const MOD_NOREPEAT: u32 = 0x4000;
 // Clipboard / Global memory
 pub const CF_BITMAP: u32 = 2;
 pub const CF_DIB: u32 = 8;
+pub const CF_UNICODETEXT: u32 = 13;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const GMEM_ZEROINIT: u32 = 0x0040;
 pub const GHND: u32 = GMEM_MOVEABLE | GMEM_ZEROINIT;
@@ -265,20 +277,43 @@ pub const ERROR_ALREADY_EXISTS: u32 = 183;
 // DPI
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
-// GDI+ constants
+// GDI+ constants match the Windows SDK PascalCase names verbatim
+#[allow(non_upper_case_globals)]
 pub const SmoothingModeAntiAlias: i32 = 4;
+#[allow(non_upper_case_globals)]
 pub const SmoothingModeHighQuality: i32 = 2;
+#[allow(non_upper_case_globals)]
 pub const TextRenderingHintClearTypeGridFit: i32 = 5;
+#[allow(non_upper_case_globals)]
+pub const TextRenderingHintAntiAliasGridFit: i32 = 3;
+#[allow(non_upper_case_globals)]
 pub const TextRenderingHintAntiAlias: i32 = 4;
+#[allow(non_upper_case_globals)]
+pub const InterpolationModeHighQualityBicubic: i32 = 7;
+#[allow(non_upper_case_globals)]
+pub const PixelOffsetModeHighQuality: i32 = 2;
+#[allow(non_upper_case_globals)]
 pub const LineCapRound: i32 = 2;
+#[allow(non_upper_case_globals)]
 pub const LineJoinRound: i32 = 2;
+#[allow(non_upper_case_globals)]
 pub const PixelFormat32bppARGB: i32 = 0x0026_200A;
+#[allow(non_upper_case_globals)]
 pub const PixelFormat32bppRGB: i32 = 0x0002_2009;
+#[allow(non_upper_case_globals)]
 pub const UnitPixel: i32 = 2;
+#[allow(non_upper_case_globals)]
 pub const FontStyleRegular: i32 = 0;
+#[allow(non_upper_case_globals)]
 pub const FontStyleBold: i32 = 1;
+#[allow(non_upper_case_globals)]
 pub const StringAlignmentNear: i32 = 0;
+#[allow(non_upper_case_globals)]
 pub const StringAlignmentCenter: i32 = 1;
+#[allow(non_upper_case_globals)]
+pub const StringFormatFlagsMeasureTrailingSpaces: i32 = 0x0000_0800;
+#[allow(non_upper_case_globals)]
+pub const StringFormatFlagsNoWrap: i32 = 0x0000_1000;
 
 // GDI+ Image encoders
 #[repr(C)]
@@ -329,6 +364,7 @@ pub struct EncoderParameters {
     pub Parameter: [EncoderParameter; 1],
 }
 
+#[allow(non_upper_case_globals)]
 pub const EncoderParameterValueTypeLong: u32 = 4;
 
 #[repr(C)]
@@ -416,6 +452,20 @@ pub struct RectF {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+impl RectF {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+pub fn loword_i32(lp: LPARAM) -> i32 {
+    (lp & 0xFFFF) as u16 as i16 as i32
+}
+
+pub fn hiword_i32(lp: LPARAM) -> i32 {
+    ((lp >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 #[repr(C)]
@@ -652,6 +702,7 @@ extern "system" {
     pub fn CloseClipboard() -> BOOL;
     pub fn EmptyClipboard() -> BOOL;
     pub fn SetClipboardData(uFormat: u32, hMem: HGLOBAL) -> HGLOBAL;
+    pub fn GetClipboardData(uFormat: u32) -> HGLOBAL;
     pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
     pub fn GetClipboardSequenceNumber() -> u32;
     pub fn GetOpenClipboardWindow() -> HWND;
@@ -796,6 +847,8 @@ extern "system" {
     pub fn GlobalSize(hMem: HGLOBAL) -> usize;
     pub fn Sleep(dwMilliseconds: u32);
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
 }
 
 #[link(name = "shell32")]
@@ -964,7 +1017,19 @@ extern "system" {
     ) -> i32;
     pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> i32;
     pub fn RegCloseKey(hKey: HKEY) -> i32;
+    pub fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: u32, TokenHandle: *mut HANDLE) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: u32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: u32,
+        ReturnLength: *mut u32,
+    ) -> BOOL;
 }
+
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const TOKEN_ELEVATION_CLASS: u32 = 20;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[link(name = "gdiplus")]
 extern "system" {
@@ -975,6 +1040,24 @@ extern "system" {
     pub fn GdipDeleteGraphics(graphics: *mut GpGraphics) -> GpStatus;
     pub fn GdipSetSmoothingMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
     pub fn GdipSetTextRenderingHint(graphics: *mut GpGraphics, hint: i32) -> GpStatus;
+    pub fn GdipSetInterpolationMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
+    pub fn GdipSetPixelOffsetMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
+    pub fn GdipDrawImageRectRectI(
+        graphics: *mut GpGraphics,
+        image: *mut GpImage,
+        dstx: i32,
+        dsty: i32,
+        dstwidth: i32,
+        dstheight: i32,
+        srcx: i32,
+        srcy: i32,
+        srcwidth: i32,
+        srcheight: i32,
+        srcUnit: i32,
+        imageAttributes: *const c_void,
+        callback: *const c_void,
+        callbackData: *mut c_void,
+    ) -> GpStatus;
     pub fn GdipCreateBitmapFromScan0(
         width: i32,
         height: i32,
@@ -1017,14 +1100,39 @@ extern "system" {
     pub fn GdipFillRectangle(graphics: *mut GpGraphics, brush: *mut GpBrush, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
     pub fn GdipDrawEllipse(graphics: *mut GpGraphics, pen: *mut GpPen, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
     pub fn GdipFillEllipse(graphics: *mut GpGraphics, brush: *mut GpBrush, x: f32, y: f32, w: f32, h: f32) -> GpStatus;
+    pub fn GdipNewPrivateFontCollection(fontCollection: *mut *mut GpFontCollection) -> GpStatus;
+    pub fn GdipDeletePrivateFontCollection(fontCollection: *mut *mut GpFontCollection) -> GpStatus;
+    pub fn GdipPrivateAddMemoryFont(fontCollection: *mut GpFontCollection, memory: *const c_void, length: i32) -> GpStatus;
+    pub fn GdipGetFontCollectionFamilyCount(fontCollection: *const GpFontCollection, numFound: *mut i32) -> GpStatus;
+    pub fn GdipGetFontCollectionFamilyList(
+        fontCollection: *const GpFontCollection,
+        numSought: i32,
+        gpfamilies: *mut *mut GpFontFamily,
+        numFound: *mut i32,
+    ) -> GpStatus;
     pub fn GdipCreateFontFamilyFromName(name: *const u16, collection: *const c_void, fontFamily: *mut *mut GpFontFamily) -> GpStatus;
     pub fn GdipDeleteFontFamily(fontFamily: *mut GpFontFamily) -> GpStatus;
     pub fn GdipCreateFont(fontFamily: *const GpFontFamily, emSize: f32, style: i32, unit: i32, font: *mut *mut GpFont) -> GpStatus;
     pub fn GdipDeleteFont(font: *mut GpFont) -> GpStatus;
     pub fn GdipCreateStringFormat(formatAttributes: i32, language: u16, format: *mut *mut GpStringFormat) -> GpStatus;
+    pub fn GdipStringFormatGetGenericTypographic(format: *mut *mut GpStringFormat) -> GpStatus;
+    pub fn GdipCloneStringFormat(format: *const GpStringFormat, newFormat: *mut *mut GpStringFormat) -> GpStatus;
     pub fn GdipDeleteStringFormat(format: *mut GpStringFormat) -> GpStatus;
     pub fn GdipSetStringFormatAlign(format: *mut GpStringFormat, align: i32) -> GpStatus;
     pub fn GdipSetStringFormatLineAlign(format: *mut GpStringFormat, align: i32) -> GpStatus;
+    pub fn GdipGetStringFormatFlags(format: *const GpStringFormat, flags: *mut i32) -> GpStatus;
+    pub fn GdipSetStringFormatFlags(format: *mut GpStringFormat, flags: i32) -> GpStatus;
+    pub fn GdipMeasureString(
+        graphics: *mut GpGraphics,
+        string: *const u16,
+        length: i32,
+        font: *const GpFont,
+        layoutRect: *const RectF,
+        stringFormat: *const GpStringFormat,
+        boundingBox: *mut RectF,
+        codepointsFitted: *mut i32,
+        linesFilled: *mut i32,
+    ) -> GpStatus;
     pub fn GdipDrawString(
         graphics: *mut GpGraphics,
         string: *const u16,
@@ -1036,7 +1144,18 @@ extern "system" {
     ) -> GpStatus;
     pub fn GdipCreatePath(brushMode: i32, path: *mut *mut GpPath) -> GpStatus;
     pub fn GdipDeletePath(path: *mut GpPath) -> GpStatus;
+    pub fn GdipResetPath(path: *mut GpPath) -> GpStatus;
     pub fn GdipAddPathArc(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32, startAngle: f32, sweepAngle: f32) -> GpStatus;
+    pub fn GdipAddPathString(
+        path: *mut GpPath,
+        string: *const u16,
+        length: i32,
+        family: *const GpFontFamily,
+        style: i32,
+        emSize: f32,
+        layoutRect: *const RectF,
+        format: *const GpStringFormat,
+    ) -> GpStatus;
     pub fn GdipClosePathFigure(path: *mut GpPath) -> GpStatus;
     pub fn GdipFillPath(graphics: *mut GpGraphics, brush: *mut GpBrush, path: *mut GpPath) -> GpStatus;
     pub fn GdipDrawPath(graphics: *mut GpGraphics, pen: *mut GpPen, path: *mut GpPath) -> GpStatus;
