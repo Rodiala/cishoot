@@ -18,9 +18,9 @@ const AUTO_CLOSE_MS: u64 = 5000;
 const EXIT_MS: u64 = 220;
 
 // Logical dimensions (scaled by monitor DPI)
-const SHADOW_PAD: f32 = 10.0;
-const CARD_W: f32 = 340.0;
-const CARD_H: f32 = 74.0;
+pub(crate) const SHADOW_PAD: f32 = 10.0;
+pub(crate) const CARD_W: f32 = 312.0;
+pub(crate) const CARD_H: f32 = 70.0;
 const WIN_W: f32 = CARD_W + SHADOW_PAD * 2.0;
 const WIN_H: f32 = CARD_H + SHADOW_PAD * 2.0;
 const MARGIN_EDGE: f32 = 16.0;
@@ -111,17 +111,57 @@ fn toast_anim_state(elapsed_ms: u64, closing_at_ms: Option<u64>) -> ToastAnim {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ToastAnchor {
+    pub owner: HWND,
+    pub client_right_x: f32,
+    pub client_bottom_y: f32,
+}
+
+fn toast_window_pos_for_client(
+    origin: (i32, i32),
+    client_right_x: f32,
+    client_bottom_y: f32,
+    scale: f32,
+) -> (i32, i32) {
+    let win_x = origin.0 + ((client_right_x - CARD_W - SHADOW_PAD) * scale).round() as i32;
+    let win_y = origin.1 + ((client_bottom_y - CARD_H - SHADOW_PAD) * scale).round() as i32;
+    (win_x, win_y)
+}
+
+unsafe fn anchor_screen_pos(anchor: ToastAnchor, scale: f32) -> Option<(i32, i32)> {
+    if anchor.owner == 0
+        || IsWindow(anchor.owner) == 0
+        || IsWindowVisible(anchor.owner) == 0
+        || IsIconic(anchor.owner) != 0
+    {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(anchor.owner, &mut origin) == 0 {
+        return None;
+    }
+    Some(toast_window_pos_for_client(
+        (origin.x, origin.y),
+        anchor.client_right_x,
+        anchor.client_bottom_y,
+        scale,
+    ))
+}
+
 struct ToastState {
     hwnd: HWND,
     title: String,
     subtitle: String,
     scale: f32,
+    anchor: Option<ToastAnchor>,
     anchor_x: i32,
     anchor_y: i32,
     win_w: i32,
     win_h: i32,
     started: Instant,
     closing_at_ms: Option<u64>,
+    ticks: u32,
     hover_close: bool,
     tracking_leave: bool,
     last_bar_px: i32,
@@ -172,18 +212,30 @@ fn premultiply_bgra_into(src: &[u8], dst: *mut u8) {
     }
 }
 
-unsafe fn paint_toast_surface(
-    g: *mut GpGraphics,
-    title: &str,
-    subtitle: &str,
-    progress: f32,
-    hover_close: bool,
-    scale: f32,
-) {
+pub(crate) struct ToastDrawSpec<'a> {
+    pub ox: f32,
+    pub oy: f32,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub progress: f32,
+    pub hover_close: bool,
+    pub scale: f32,
+}
+
+pub(crate) unsafe fn paint_toast_surface_at(g: *mut GpGraphics, spec: ToastDrawSpec<'_>) {
+    let ToastDrawSpec {
+        ox,
+        oy,
+        title,
+        subtitle,
+        progress,
+        hover_close,
+        scale,
+    } = spec;
     let sx = |v: f32| v * scale;
     let lw = (1.0 * scale).max(1.0);
-    let cx = sx(SHADOW_PAD);
-    let cy = sx(SHADOW_PAD);
+    let cx = ox + sx(SHADOW_PAD);
+    let cy = oy + sx(SHADOW_PAD);
     let cw = sx(CARD_W);
     let ch = sx(CARD_H);
     let rad = sx(CARD_RADIUS);
@@ -207,7 +259,7 @@ unsafe fn paint_toast_surface(
     // Left emerald check badge
     let bd = sx(32.0);
     let bx = cx + sx(14.0);
-    let by = cy + sx(18.0);
+    let by = cy + sx(15.0);
     let mut fbr: *mut GpBrush = ptr::null_mut();
     if GdipCreateSolidFill(COL_OK_BG, &mut fbr) == 0 && !fbr.is_null() {
         GdipFillEllipse(g, fbr, bx, by, bd, bd);
@@ -233,8 +285,10 @@ unsafe fn paint_toast_surface(
     }
 
     // Title & subtitle
+    let cl_x = ox + sx(CLOSE_BOX.0);
+    let cl_y = oy + sx(CLOSE_BOX.1);
     let tx = bx + bd + sx(12.0);
-    let tw = (sx(CLOSE_BOX.0) - sx(6.0) - tx).max(40.0);
+    let tw = (cl_x - sx(6.0) - tx).max(40.0);
     let (fam_bold, title_font) = create_geist_font(13.5 * scale, true);
     let (fam_reg, sub_font) = create_geist_font(12.0 * scale, false);
     let fmt = create_typographic_format();
@@ -246,7 +300,7 @@ unsafe fn paint_toast_surface(
         let mut br: *mut GpBrush = ptr::null_mut();
         if GdipCreateSolidFill(COL_INK_PRIMARY, &mut br) == 0 && !br.is_null() {
             let wt: Vec<u16> = title.encode_utf16().collect();
-            let trc = RectF::new(tx, cy + sx(14.0), tw, sx(20.0));
+            let trc = RectF::new(tx, cy + sx(12.0), tw, sx(20.0));
             GdipDrawString(g, wt.as_ptr(), wt.len() as i32, title_font, &trc, fmt, br);
             GdipDeleteBrush(br);
         }
@@ -255,7 +309,7 @@ unsafe fn paint_toast_surface(
         let mut br: *mut GpBrush = ptr::null_mut();
         if GdipCreateSolidFill(COL_INK_SECONDARY, &mut br) == 0 && !br.is_null() {
             let ws: Vec<u16> = subtitle.encode_utf16().collect();
-            let src_rc = RectF::new(tx, cy + sx(34.0), tw, sx(18.0));
+            let src_rc = RectF::new(tx, cy + sx(32.0), tw, sx(18.0));
             GdipDrawString(g, ws.as_ptr(), ws.len() as i32, sub_font, &src_rc, fmt, br);
             GdipDeleteBrush(br);
         }
@@ -267,8 +321,6 @@ unsafe fn paint_toast_surface(
     if !fam_bold.is_null() { GdipDeleteFontFamily(fam_bold); }
 
     // Close button (X)
-    let cl_x = sx(CLOSE_BOX.0);
-    let cl_y = sx(CLOSE_BOX.1);
     let cl_w = sx(CLOSE_BOX.2);
     let cl_h = sx(CLOSE_BOX.3);
     if hover_close {
@@ -318,17 +370,28 @@ unsafe fn rerender_toast_buffer(st: &mut ToastState, progress: f32) {
         GdipSetSmoothingMode(g, SmoothingModeHighQuality);
         GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
         GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
-        paint_toast_surface(g, &st.title, &st.subtitle, progress, st.hover_close, st.scale);
+        paint_toast_surface_at(
+            g,
+            ToastDrawSpec {
+                ox: 0.0,
+                oy: 0.0,
+                title: &st.title,
+                subtitle: &st.subtitle,
+                progress,
+                hover_close: st.hover_close,
+                scale: st.scale,
+            },
+        );
         GdipDeleteGraphics(g);
     }
     GdipDisposeImage(bmp);
     premultiply_bgra_into(&st.raw_buf, st.bits);
 }
 
-unsafe fn push_layered(st: &ToastState, anim: ToastAnim) {
+unsafe fn push_layered(st: &ToastState, anim: ToastAnim) -> bool {
     let pt_dst = POINT {
         x: st.anchor_x,
-        y: st.anchor_y + anim.slide_px.round() as i32,
+        y: st.anchor_y + (anim.slide_px * st.scale).round() as i32,
     };
     let size = SIZE {
         cx: st.win_w,
@@ -341,7 +404,7 @@ unsafe fn push_layered(st: &ToastState, anim: ToastAnim) {
         SourceConstantAlpha: anim.alpha,
         AlphaFormat: AC_SRC_ALPHA,
     };
-    let _ = UpdateLayeredWindow(
+    UpdateLayeredWindow(
         st.hwnd,
         0,
         &pt_dst,
@@ -351,7 +414,7 @@ unsafe fn push_layered(st: &ToastState, anim: ToastAnim) {
         0,
         &blend,
         ULW_ALPHA,
-    );
+    ) != 0
 }
 
 unsafe fn tick_toast(hwnd: HWND) {
@@ -363,13 +426,20 @@ unsafe fn tick_toast(hwnd: HWND) {
         if anim.done {
             return (true, st.hwnd);
         }
+        if let Some(a) = st.anchor {
+            if let Some((nx, ny)) = anchor_screen_pos(a, st.scale) {
+                st.anchor_x = nx;
+                st.anchor_y = ny;
+            }
+        }
+        st.ticks = st.ticks.saturating_add(1);
         let bar_px = (CARD_W * st.scale * anim.progress).round() as i32;
         if bar_px != st.last_bar_px || st.hover_close != st.last_hover {
             st.last_bar_px = bar_px;
             st.last_hover = st.hover_close;
             rerender_toast_buffer(st, anim.progress);
         }
-        push_layered(st, anim);
+        let _ = push_layered(st, anim);
         (false, 0)
     });
     if done {
@@ -388,7 +458,13 @@ fn close_hit(x: f32, y: f32, scale: f32) -> bool {
     x >= cx && x <= cx + cw && y >= cy && y <= cy + ch
 }
 
-pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_ver: &str) {
+pub fn show_update_toast(
+    hinst: HINSTANCE,
+    owner_hwnd: HWND,
+    from_ver: &str,
+    to_ver: &str,
+    anchor: Option<ToastAnchor>,
+) -> bool {
     unsafe {
         let prev = TOAST.with(|cell| {
             cell.try_borrow().ok().and_then(|b| b.as_ref().map(|s| s.hwnd))
@@ -399,34 +475,63 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
             }
         }
 
-        let mut work = RECT::default();
-        let got_work = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            (&mut work as *mut RECT) as *mut c_void,
-            0,
-        ) != 0;
-        let dpi = GetDpiForSystem().max(96);
+        let active_anchor = anchor.filter(|a| a.owner != 0 && IsWindow(a.owner) != 0);
+        let dpi = active_anchor
+            .map(|a| GetDpiForWindow(a.owner))
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| GetDpiForSystem())
+            .max(96);
         let scale = dpi as f32 / 96.0;
         let win_w = (WIN_W * scale).round() as i32;
         let win_h = (WIN_H * scale).round() as i32;
-        let margin = (MARGIN_EDGE * scale).round() as i32;
-        let pad = (SHADOW_PAD * scale).round() as i32;
-        let anchor_x = if got_work {
-            work.right - win_w - margin + pad
+
+        let (anchored, anchor_x, anchor_y) = if let Some(a) = active_anchor {
+            if let Some((ax, ay)) = anchor_screen_pos(a, scale) {
+                (Some(a), ax, ay)
+            } else {
+                (None, 0, 0)
+            }
         } else {
-            GetSystemMetrics(SM_CXVIRTUALSCREEN) - win_w - margin
+            (None, 0, 0)
         };
-        let anchor_y = if got_work {
-            work.bottom - win_h - margin + pad
+
+        let (anchor_x, anchor_y) = if anchored.is_some() {
+            (anchor_x, anchor_y)
         } else {
-            GetSystemMetrics(SM_CYVIRTUALSCREEN) - win_h - margin
+            let mut work = RECT::default();
+            let got_work = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut RECT) as *mut c_void,
+                0,
+            ) != 0;
+            let margin = (MARGIN_EDGE * scale).round() as i32;
+            let pad = (SHADOW_PAD * scale).round() as i32;
+            let ax = if got_work {
+                work.right - win_w - margin + pad
+            } else {
+                GetSystemMetrics(SM_CXVIRTUALSCREEN) - win_w - margin
+            };
+            let ay = if got_work {
+                work.bottom - win_h - margin + pad
+            } else {
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) - win_h - margin
+            };
+            (ax, ay)
         };
+
+        // Owned popups stay above their owner without floating over other apps;
+        // only fall back to TOPMOST when unanchored at screen bottom-right.
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        if anchored.is_none() {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        let parent_owner = anchored.map(|a| a.owner).unwrap_or(owner_hwnd);
 
         let cname = wide(TOAST_CLASS);
         let title_w = wide("Cishot Updated");
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            ex_style,
             cname.as_ptr(),
             title_w.as_ptr(),
             WS_POPUP,
@@ -434,13 +539,13 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
             anchor_y,
             win_w,
             win_h,
-            owner_hwnd,
+            parent_owner,
             0,
             hinst,
             ptr::null_mut(),
         );
         if hwnd == 0 {
-            return;
+            return false;
         }
 
         let screen_dc = GetDC(0);
@@ -461,7 +566,7 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
             if bmp != 0 { DeleteObject(bmp); }
             if mem_dc != 0 { DeleteDC(mem_dc); }
             DestroyWindow(hwnd);
-            return;
+            return false;
         }
         let old_bmp = SelectObject(mem_dc, bmp);
 
@@ -470,12 +575,14 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
             title: "Update successful".into(),
             subtitle: format!("Updated from v{} to v{}", from_ver, to_ver),
             scale,
+            anchor: anchored,
             anchor_x,
             anchor_y,
             win_w,
             win_h,
             started: Instant::now(),
             closing_at_ms: None,
+            ticks: 0,
             hover_close: false,
             tracking_leave: false,
             last_bar_px: -1,
@@ -489,7 +596,7 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
         let anim0 = toast_anim_state(0, None);
         rerender_toast_buffer(&mut st, anim0.progress);
         st.last_bar_px = (CARD_W * scale * anim0.progress).round() as i32;
-        push_layered(&st, anim0);
+        let ulw_ok = push_layered(&st, anim0);
 
         TOAST.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
@@ -497,8 +604,17 @@ pub fn show_update_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_
             }
         });
 
+        if !ulw_ok {
+            DestroyWindow(hwnd);
+            return false;
+        }
+
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, TIMER_TOAST, FRAME_MS, ptr::null());
+        if SetTimer(hwnd, TIMER_TOAST, FRAME_MS, ptr::null()) == 0 {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        true
     }
 }
 
@@ -607,6 +723,43 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+/// Exercises the live layered toast window and message pump for `--selftest`.
+pub(crate) fn verify_live_toast(hinst: HINSTANCE, owner_hwnd: HWND, from_ver: &str, to_ver: &str) -> Result<String, String> {
+    if !show_update_toast(hinst, owner_hwnd, from_ver, to_ver, None) {
+        return Err("show_update_toast returned false".into());
+    }
+    let deadline = Instant::now() + std::time::Duration::from_millis(120);
+    unsafe {
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(10);
+        }
+        let info = TOAST.with(|cell| {
+            cell.try_borrow().ok().and_then(|b| {
+                b.as_ref().map(|st| {
+                    let anim = toast_anim_state(st.started.elapsed().as_millis() as u64, st.closing_at_ms);
+                    (st.hwnd, IsWindowVisible(st.hwnd) != 0, anim.alpha, st.ticks, push_layered(st, anim))
+                })
+            })
+        });
+        let Some((toast_hwnd, visible, alpha, ticks, ulw_ok)) = info else {
+            return Err("toast state missing after live pump".into());
+        };
+        DestroyWindow(toast_hwnd);
+        if !visible || !ulw_ok || alpha == 0 || ticks == 0 {
+            return Err(format!(
+                "live toast check failed: visible={} ulw_ok={} alpha={} ticks={}",
+                visible, ulw_ok, alpha, ticks
+            ));
+        }
+        Ok(format!("visible={} ulw_ok={} alpha={} ticks={}", visible, ulw_ok, alpha, ticks))
+    }
+}
+
 /// Renders the update toast over a neutral backdrop at 1.25x DPI for `--selftest`.
 pub(crate) fn render_toast_preview(path: &str, from_ver: &str, to_ver: &str) -> Result<(), String> {
     let scale = 1.25f32;
@@ -632,7 +785,18 @@ pub(crate) fn render_toast_preview(path: &str, from_ver: &str, to_ver: &str) -> 
             GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
             GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
             let sub = format!("Updated from v{} to v{}", from_ver, to_ver);
-            paint_toast_surface(g, "Update successful", &sub, 0.72, false, scale);
+            paint_toast_surface_at(
+                g,
+                ToastDrawSpec {
+                    ox: 0.0,
+                    oy: 0.0,
+                    title: "Update successful",
+                    subtitle: &sub,
+                    progress: 0.72,
+                    hover_close: false,
+                    scale,
+                },
+            );
             GdipDeleteGraphics(g);
         }
         GdipDisposeImage(bmp);
@@ -669,5 +833,16 @@ mod tests {
         let manual = toast_anim_state(1000 + EXIT_MS, Some(1000));
         assert_eq!(manual.alpha, 0);
         assert!(manual.done);
+    }
+
+    #[test]
+    fn toast_anchor_aligns_card_over_right_bottom_update_slot() {
+        let (x1, y1) = toast_window_pos_for_client((100, 200), 516.0, 688.0, 1.0);
+        assert_eq!(x1, 100 + 194);
+        assert_eq!(y1, 200 + 608);
+
+        let (x2, y2) = toast_window_pos_for_client((100, 200), 516.0, 688.0, 1.25);
+        assert_eq!(x2, 100 + 243);
+        assert_eq!(y2, 200 + 760);
     }
 }

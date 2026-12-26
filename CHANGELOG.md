@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.6
+- Reopen Preferences automatically after an in-app update completes
+- Show the 5-second update success toast anchored over the Update button slot
+- Check live UpdateLayeredWindow and timer animation during --selftest
+- Add GitHub social preview image (1280x640)
+
 ## v0.2.5
 - Make Instruction callouts larger by default (40px), higher contrast, and resizable
 - Adjust Instruction size via toolbar -/+ stepper, mouse wheel, or Ctrl +/-

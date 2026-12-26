@@ -720,6 +720,31 @@ unsafe fn start_capture(hwnd: HWND) {
     overlay::start_capture_overlay(app_hinst(), hwnd, opts, notify_balloon);
 }
 
+unsafe fn open_options_dialog(hwnd: HWND) -> HWND {
+    let cfg = get_config();
+    if !cfg.prioritize_screenshot {
+        // Suspend global hotkey while Options is open when priority mode is off
+        UnregisterHotKey(hwnd, HOTKEY_ID);
+        let prev_hook = kb_hook();
+        if prev_hook != 0 {
+            UnhookWindowsHookEx(prev_hook);
+            set_kb_hook(0);
+        }
+    }
+    options::show_options_dialog(
+        app_hinst(),
+        hwnd,
+        cfg,
+        autostart_enabled(),
+        options::OptionsCallbacks {
+            on_apply: on_options_applied,
+            on_recording_changed,
+            on_install_update,
+            on_close: on_options_closed,
+        },
+    )
+}
+
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     if menu == 0 {
@@ -766,28 +791,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             strip::show_if_nonempty();
         }
         IDM_OPTIONS => {
-            let cfg = get_config();
-            if !cfg.prioritize_screenshot {
-                // Suspend global hotkey while Options is open when priority mode is off
-                UnregisterHotKey(hwnd, HOTKEY_ID);
-                let prev_hook = kb_hook();
-                if prev_hook != 0 {
-                    UnhookWindowsHookEx(prev_hook);
-                    set_kb_hook(0);
-                }
-            }
-            options::show_options_dialog(
-                app_hinst(),
-                hwnd,
-                cfg,
-                autostart_enabled(),
-                options::OptionsCallbacks {
-                    on_apply: on_options_applied,
-                    on_recording_changed,
-                    on_install_update,
-                    on_close: on_options_closed,
-                },
-            );
+            let _ = open_options_dialog(hwnd);
         }
         IDM_EXIT => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1142,6 +1146,9 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let opt_upd_path = std::env::temp_dir().join("cishot_options_update_preview.png");
         options::render_options_update_preview(&opt_upd_path.to_string_lossy(), &preview_cfg, 1.25)?;
         lines.push(format!("OPTIONS_UPDATE_PREVIEW OK: {}", opt_upd_path.to_string_lossy()));
+        let opt_updated_path = std::env::temp_dir().join("cishot_options_updated_preview.png");
+        options::render_options_updated_preview(&opt_updated_path.to_string_lossy(), &preview_cfg, "0.2.4", updater::CURRENT_VERSION, 1.25)?;
+        lines.push(format!("OPTIONS_UPDATED_PREVIEW OK: {}", opt_updated_path.to_string_lossy()));
         let tb_path = std::env::temp_dir().join("cishot_toolbar_preview.png");
         overlay::render_toolbar_preview(&tb_path.to_string_lossy())?;
         lines.push(format!("TOOLBAR_PREVIEW OK: {}", tb_path.to_string_lossy()));
@@ -1154,6 +1161,8 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let toast_path = std::env::temp_dir().join("cishot_update_toast_preview.png");
         toast::render_toast_preview(&toast_path.to_string_lossy(), "0.2.4", updater::CURRENT_VERSION)?;
         lines.push(format!("UPDATE_TOAST_PREVIEW OK: {}", toast_path.to_string_lossy()));
+        let live_toast = toast::verify_live_toast(app_hinst(), owner_hwnd, "0.2.4", updater::CURRENT_VERSION)?;
+        lines.push(format!("UPDATE_TOAST_LIVE OK: {}", live_toast));
     }
 
     lines.push(format!(
@@ -1345,7 +1354,20 @@ fn main() {
             persist_config(&cleared);
             set_config(cleared);
             if !from_ver.is_empty() && from_ver != updater::CURRENT_VERSION {
-                toast::show_update_toast(hinst, hwnd, &from_ver, updater::CURRENT_VERSION);
+                let opts_hwnd = open_options_dialog(hwnd);
+                let owner = if opts_hwnd != 0 { opts_hwnd } else { hwnd };
+                let anchor = (opts_hwnd != 0).then_some(toast::ToastAnchor {
+                    owner: opts_hwnd,
+                    client_right_x: options::TOAST_ANCHOR_RIGHT,
+                    client_bottom_y: options::TOAST_ANCHOR_BOTTOM,
+                });
+                if !toast::show_update_toast(hinst, owner, &from_ver, updater::CURRENT_VERSION, anchor) {
+                    notify_balloon_raw(
+                        "Update successful".into(),
+                        format!("Updated from v{} to v{}", from_ver, updater::CURRENT_VERSION),
+                        NIIF_INFO,
+                    );
+                }
             }
         }
 

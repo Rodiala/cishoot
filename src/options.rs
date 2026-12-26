@@ -171,6 +171,9 @@ const FOOTER_DIV_BASE_Y: f32 = 692.0;
 const BTN_CANCEL_BASE: RectFBox = RectFBox::new(324.0, 704.0, 82.0, 34.0);
 const BTN_SAVE_BASE: RectFBox = RectFBox::new(416.0, 704.0, 100.0, 34.0);
 
+pub const TOAST_ANCHOR_RIGHT: f32 = CARD_X + CARD_W;
+pub const TOAST_ANCHOR_BOTTOM: f32 = FOOTER_DIV_BASE_Y - 4.0;
+
 fn whats_new_extra_h(line_count: usize) -> f32 {
     if line_count == 0 {
         0.0
@@ -491,13 +494,13 @@ pub fn show_options_dialog(
     current_cfg: Config,
     autostart: bool,
     callbacks: OptionsCallbacks,
-) {
+) -> HWND {
     unsafe {
         let existing = OPT_HWND.with(|h| *h.borrow());
         if existing != 0 && IsWindow(existing) != 0 {
             SetForegroundWindow(existing);
             SetFocus(existing);
-            return;
+            return existing;
         }
 
         UPDATE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -541,7 +544,7 @@ pub fn show_options_dialog(
         );
         if hwnd == 0 {
             (callbacks.on_close)();
-            return;
+            return 0;
         }
 
         let ico_sm = create_app_icon(16);
@@ -648,6 +651,7 @@ pub fn show_options_dialog(
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        hwnd
     }
 }
 
@@ -1719,15 +1723,28 @@ unsafe fn paint_options(st: &mut OptionsState, hdc: HDC) {
     BitBlt(hdc, 0, 0, st.w, st.h, st.bb_dc, 0, 0, SRCCOPY);
 }
 
-fn render_options_surface_to_png(
-    path: &str,
-    cfg: &Config,
+struct PreviewSpec<'a> {
     autostart: bool,
     info_open: bool,
     recording_hotkey: bool,
-    update: &UpdateStatus,
+    update: &'a UpdateStatus,
+    overlay_toast: Option<(&'a str, &'a str)>,
     scale: f32,
+}
+
+fn render_options_surface_to_png(
+    path: &str,
+    cfg: &Config,
+    spec: PreviewSpec<'_>,
 ) -> Result<(), String> {
+    let PreviewSpec {
+        autostart,
+        info_open,
+        recording_hotkey,
+        update,
+        overlay_toast,
+        scale,
+    } = spec;
     let note_lines = match update {
         UpdateStatus::Available(rel) | UpdateStatus::Downloading { release: rel, .. } => unsafe {
             let mut fonts = OptFonts::create(scale * SUPERSAMPLE);
@@ -1778,6 +1795,23 @@ fn render_options_surface_to_png(
                     scale,
                 },
             );
+            if let Some((from_ver, to_ver)) = overlay_toast {
+                let ox = ((TOAST_ANCHOR_RIGHT - crate::toast::CARD_W - crate::toast::SHADOW_PAD) * scale).round() * SUPERSAMPLE;
+                let oy = ((TOAST_ANCHOR_BOTTOM - crate::toast::CARD_H - crate::toast::SHADOW_PAD) * scale).round() * SUPERSAMPLE;
+                let sub = format!("Updated from v{} to v{}", from_ver, to_ver);
+                crate::toast::paint_toast_surface_at(
+                    ss_g,
+                    crate::toast::ToastDrawSpec {
+                        ox,
+                        oy,
+                        title: "Update successful",
+                        subtitle: &sub,
+                        progress: 0.72,
+                        hover_close: false,
+                        scale: scale * SUPERSAMPLE,
+                    },
+                );
+            }
             fonts.destroy();
             GdipDeleteGraphics(ss_g);
         }
@@ -1829,11 +1863,14 @@ pub(crate) fn render_options_preview(
     render_options_surface_to_png(
         path,
         cfg,
-        autostart,
-        info_open,
-        recording_hotkey,
-        &UpdateStatus::Idle,
-        scale,
+        PreviewSpec {
+            autostart,
+            info_open,
+            recording_hotkey,
+            update: &UpdateStatus::Idle,
+            overlay_toast: None,
+            scale,
+        },
     )
 }
 
@@ -1851,7 +1888,40 @@ pub(crate) fn render_options_update_preview(path: &str, cfg: &Config, scale: f32
         download_url: "https://github.com/Rodiala/cishoot/releases/download/v0.3.0/Cishot-Setup-0.3.0.exe".into(),
         size: 2_380_000,
     });
-    render_options_surface_to_png(path, cfg, true, false, false, &sample, scale)
+    render_options_surface_to_png(
+        path,
+        cfg,
+        PreviewSpec {
+            autostart: true,
+            info_open: false,
+            recording_hotkey: false,
+            update: &sample,
+            overlay_toast: None,
+            scale,
+        },
+    )
+}
+
+/// Renders the Options dialog after update with the toast anchored over the Update button for `--selftest`.
+pub(crate) fn render_options_updated_preview(
+    path: &str,
+    cfg: &Config,
+    from_ver: &str,
+    to_ver: &str,
+    scale: f32,
+) -> Result<(), String> {
+    render_options_surface_to_png(
+        path,
+        cfg,
+        PreviewSpec {
+            autostart: true,
+            info_open: false,
+            recording_hotkey: false,
+            update: &UpdateStatus::Idle,
+            overlay_toast: Some((from_ver, to_ver)),
+            scale,
+        },
+    )
 }
 
 fn push_update_event(hwnd: HWND, ev: UpdateEvent) {
@@ -2404,5 +2474,17 @@ mod tests {
         assert_eq!((FMT_TRACK.x + FMT_TRACK.w) as i32, INNER_R as i32);
         assert_eq!((BTN_UPDATE.x + BTN_UPDATE.w) as i32, INNER_R as i32);
         assert_eq!((BTN_SAVE_BASE.x + BTN_SAVE_BASE.w) as i32, (CARD_X + CARD_W) as i32);
+    }
+
+    #[test]
+    fn update_toast_covers_update_button_without_blocking_footer_buttons() {
+        let toast_l = TOAST_ANCHOR_RIGHT - crate::toast::CARD_W;
+        let toast_t = TOAST_ANCHOR_BOTTOM - crate::toast::CARD_H;
+        assert!(toast_l < BTN_UPDATE.x && TOAST_ANCHOR_RIGHT >= BTN_UPDATE.x + BTN_UPDATE.w);
+        assert!(toast_t <= BTN_UPDATE.y && TOAST_ANCHOR_BOTTOM >= BTN_UPDATE.y + BTN_UPDATE.h);
+        const {
+            assert!(TOAST_ANCHOR_BOTTOM < BTN_CANCEL_BASE.y);
+            assert!(TOAST_ANCHOR_BOTTOM < BTN_SAVE_BASE.y);
+        }
     }
 }

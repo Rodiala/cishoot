@@ -105,6 +105,7 @@ pub const ULW_ALPHA: u32 = 0x0000_0002;
 pub const AC_SRC_OVER: u8 = 0x00;
 pub const AC_SRC_ALPHA: u8 = 0x01;
 pub const SPI_GETWORKAREA: u32 = 0x0030;
+pub const PM_REMOVE: u32 = 0x0001;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -711,6 +712,13 @@ extern "system" {
     pub fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     pub fn SetFocus(hwnd: HWND) -> HWND;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: u32,
+        wMsgFilterMax: u32,
+        wRemoveMsg: u32,
+    ) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     pub fn PostMessageW(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
@@ -746,6 +754,9 @@ extern "system" {
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
     pub fn GetWindowRect(hwnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn ClientToScreen(hwnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    pub fn IsIconic(hwnd: HWND) -> BOOL;
     pub fn GetWindowTextW(hwnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn SendMessageW(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
