@@ -888,7 +888,7 @@ unsafe fn paint_options_surface(g: *mut GpGraphics, fonts: &OptFonts, view: Opti
         RectF::new(sx(68.0), sx(40.0), sx(240.0), sx(16.0)),
         COL_INK_MUTED,
     );
-    let ver = "v0.2.1";
+    let ver = "v0.2.2";
     let ver_w = measure_w(g, fonts.meta, fonts.fmt_near, ver) + 2.0;
     draw_text_cached(
         g,

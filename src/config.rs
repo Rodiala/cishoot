@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -75,33 +77,103 @@ pub fn default_save_dir() -> String {
     String::new()
 }
 
-/// Computes the next sequential screenshot filename in `dir`:
-/// `Screenshot.<ext>`, `Screenshot_1.<ext>`, `Screenshot_2.<ext>`, ...
-/// If `Screenshot_1131.*` already exists, returns `Screenshot_1132.<ext>`.
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp"];
+
+struct PrefixStats {
+    count: usize,
+    max_idx: u64,
+    display_prefix: String,
+    pad_width: usize,
+}
+
+fn parse_numbered_stem(stem: &str) -> Option<(&str, &str, u64)> {
+    let (prefix, digits) = stem.rsplit_once('_')?;
+    if prefix.is_empty()
+        || prefix.bytes().all(|b| b.is_ascii_digit())
+        || digits.is_empty()
+        || digits.len() > 9
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx = digits.parse::<u64>().ok()?;
+    Some((prefix, digits, idx))
+}
+
+fn next_name_from_stems(stems: &[String], ext: &str) -> String {
+    let mut found_screenshot_base = false;
+    let mut groups: HashMap<String, PrefixStats> = HashMap::new();
+
+    for stem in stems {
+        if stem.eq_ignore_ascii_case("screenshot") {
+            found_screenshot_base = true;
+            continue;
+        }
+        let Some((prefix, digits, idx)) = parse_numbered_stem(stem) else { continue };
+        let key = prefix.to_ascii_lowercase();
+        let pad_width = if digits.len() > 1 && digits.starts_with('0') { digits.len() } else { 0 };
+        groups
+            .entry(key)
+            .and_modify(|s| {
+                s.count += 1;
+                if idx > s.max_idx {
+                    s.max_idx = idx;
+                    s.display_prefix = prefix.to_string();
+                    s.pad_width = pad_width;
+                }
+            })
+            .or_insert_with(|| PrefixStats {
+                count: 1,
+                max_idx: idx,
+                display_prefix: prefix.to_string(),
+                pad_width,
+            });
+    }
+
+    if let Some((_, best)) = groups.into_iter().max_by_key(|(key, s)| {
+        (s.count, key == "screenshot", s.max_idx, Reverse(key.clone()))
+    }) {
+        let next = best.max_idx.saturating_add(1);
+        return if best.pad_width > 0 {
+            format!("{}_{:0width$}.{}", best.display_prefix, next, ext, width = best.pad_width)
+        } else {
+            format!("{}_{}.{}", best.display_prefix, next, ext)
+        };
+    }
+
+    if found_screenshot_base {
+        format!("Screenshot_1.{}", ext)
+    } else {
+        format!("Screenshot.{}", ext)
+    }
+}
+
+/// Picks the next sequential image filename by matching the dominant `<prefix>_<number>`
+/// pattern in `dir` (for example `ss_1.png` -> `ss_2.png`), falling back to `Screenshot.<ext>`.
 pub fn next_screenshot_name(dir: &str, ext: &str) -> String {
-    let mut found_base = false;
-    let mut max_idx: Option<u64> = None;
+    let mut stems = Vec::new();
     if !dir.is_empty() {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-                let stem_lc = stem.to_ascii_lowercase();
-                if stem_lc == "screenshot" {
-                    found_base = true;
-                } else if let Some(rest) = stem_lc.strip_prefix("screenshot_") {
-                    if let Ok(n) = rest.parse::<u64>() {
-                        max_idx = Some(max_idx.map_or(n, |cur| cur.max(n)));
-                    }
+                if !path.is_file() {
+                    continue;
+                }
+                let is_img = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| IMAGE_EXTS.iter().any(|ok| e.eq_ignore_ascii_case(ok)))
+                    .unwrap_or(false);
+                if !is_img {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    stems.push(stem.to_string());
                 }
             }
         }
     }
-    match (found_base, max_idx) {
-        (_, Some(n)) => format!("Screenshot_{}.{}", n.saturating_add(1), ext),
-        (true, None) => format!("Screenshot_1.{}", ext),
-        (false, None) => format!("Screenshot.{}", ext),
-    }
+    next_name_from_stems(&stems, ext)
 }
 
 impl Default for Config {
@@ -333,4 +405,42 @@ pub fn format_hotkey(mods: u32, vk: u32) -> String {
     }
     parts.push(vk_to_name(vk));
     parts.join(" + ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn next_name_auto_detects_folder_pattern_and_padding() {
+        assert_eq!(next_name_from_stems(&[], "png"), "Screenshot.png");
+        assert_eq!(next_name_from_stems(&s(&["Screenshot"]), "png"), "Screenshot_1.png");
+        assert_eq!(next_name_from_stems(&s(&["Screenshot_1155"]), "png"), "Screenshot_1156.png");
+        assert_eq!(next_name_from_stems(&s(&["ss_1"]), "png"), "ss_2.png");
+        assert_eq!(next_name_from_stems(&s(&["ss_1", "ss_2", "old_9"]), "jpg"), "ss_3.jpg");
+        assert_eq!(next_name_from_stems(&s(&["ss_009"]), "png"), "ss_010.png");
+        assert_eq!(next_name_from_stems(&s(&["ss_1", "SS_4"]), "png"), "SS_5.png");
+        assert_eq!(next_name_from_stems(&s(&["ss_1", "Screenshot_12"]), "png"), "Screenshot_13.png");
+        assert_eq!(next_name_from_stems(&s(&["logo"]), "png"), "Screenshot.png");
+        assert_eq!(next_name_from_stems(&s(&["Screenshot", "ss_1", "ss_2"]), "png"), "ss_3.png");
+        assert_eq!(next_name_from_stems(&s(&["123_4"]), "png"), "Screenshot.png");
+        assert_eq!(next_name_from_stems(&s(&["shot_202612270102"]), "png"), "Screenshot.png");
+    }
+
+    #[test]
+    fn next_screenshot_name_ignores_non_image_files_and_dirs() {
+        let dir = std::env::temp_dir().join(format!("cishot_name_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("archive_99")).unwrap();
+        fs::write(dir.join("report_2025.pdf"), b"").unwrap();
+        fs::write(dir.join("ss_1.png"), b"").unwrap();
+        fs::write(dir.join("ss_2.jpg"), b"").unwrap();
+        let next = next_screenshot_name(&dir.to_string_lossy(), "png");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(next, "ss_3.png");
+    }
 }

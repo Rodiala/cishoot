@@ -1007,6 +1007,9 @@ fn run_selftest(owner_hwnd: HWND) -> Result<String, String> {
         let opt_info_path = std::env::temp_dir().join("cishot_options_info_preview.png");
         options::render_options_preview(&opt_info_path.to_string_lossy(), &preview_cfg, true, true, false, 1.25)?;
         lines.push(format!("OPTIONS_INFO_PREVIEW OK: {}", opt_info_path.to_string_lossy()));
+        let tb_path = std::env::temp_dir().join("cishot_toolbar_preview.png");
+        overlay::render_toolbar_preview(&tb_path.to_string_lossy())?;
+        lines.push(format!("TOOLBAR_PREVIEW OK: {}", tb_path.to_string_lossy()));
     }
 
     lines.push(format!(

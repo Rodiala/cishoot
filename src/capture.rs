@@ -543,6 +543,18 @@ impl Drop for DesktopCapture {
 }
 
 impl DesktopCapture {
+    pub(crate) fn empty(width: i32, height: i32) -> Self {
+        Self {
+            vx: 0,
+            vy: 0,
+            width,
+            height,
+            pixels: Vec::new(),
+            hbmp_full: 0,
+            hbmp_dim: 0,
+        }
+    }
+
     pub fn capture_virtual_screen(capture_cursor: bool) -> Result<Self, String> {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);

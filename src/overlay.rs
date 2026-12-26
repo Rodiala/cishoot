@@ -11,8 +11,8 @@ use crate::capture::{
 };
 use crate::clipboard::copy_bgra_reliable;
 use crate::config::{
-    SaveFormat, MAX_MARKER_SIZE, MAX_STROKE_SIZE, MAX_TEXT_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE,
-    MIN_TEXT_SIZE,
+    SaveFormat, DEFAULT_MARKER_SIZE, DEFAULT_TEXT_SIZE, MAX_MARKER_SIZE, MAX_STROKE_SIZE,
+    MAX_TEXT_SIZE, MIN_MARKER_SIZE, MIN_STROKE_SIZE, MIN_TEXT_SIZE,
 };
 use crate::win32::*;
 
@@ -791,6 +791,9 @@ unsafe fn update_tooltip(st: &mut OverlayState) {
 }
 
 fn active_monitor_bounds(st: &OverlayState, r: RECT) -> RECT {
+    if st.hwnd == 0 {
+        return RECT::new(0, 0, st.capture.width, st.capture.height);
+    }
     let screen_pt = POINT {
         x: st.capture.vx + (r.left + r.right) / 2,
         y: st.capture.vy + r.bottom,
@@ -1484,57 +1487,7 @@ unsafe fn draw_overlay(st: &mut OverlayState, hdc: HDC, paint_rc: RECT) {
         }
 
         if let Some(sel_raw) = st.sel {
-            let r = sel_raw.normalized();
-            if r.width() > 1 && r.height() > 1 {
-                // Lightshot-style dashed black + white marching border (smooth 60fps dash offset)
-                let mut pen_blk: *mut GpPen = ptr::null_mut();
-                if GdipCreatePen1(0xFF00_0000, 1.0, UnitPixel, &mut pen_blk) == 0 && !pen_blk.is_null() {
-                    GdipDrawRectangle(g, pen_blk, r.left as f32, r.top as f32, r.width() as f32, r.height() as f32);
-                    GdipDeletePen(pen_blk);
-                }
-                let mut pen_wht: *mut GpPen = ptr::null_mut();
-                if GdipCreatePen1(0xFFFF_FFFF, 1.0, UnitPixel, &mut pen_wht) == 0 && !pen_wht.is_null() {
-                    GdipSetPenDashStyle(pen_wht, DASH_STYLE_DASH);
-                    GdipSetPenDashOffset(pen_wht, st.dash_offset);
-                    GdipDrawRectangle(g, pen_wht, r.left as f32, r.top as f32, r.width() as f32, r.height() as f32);
-                    GdipDeletePen(pen_wht);
-                }
-
-                // 8 small white square resize handles with black borders (Lightshot style)
-                let pts = [
-                    (r.left, r.top), ((r.left + r.right) / 2, r.top), (r.right, r.top),
-                    (r.right, (r.top + r.bottom) / 2), (r.right, r.bottom),
-                    ((r.left + r.right) / 2, r.bottom), (r.left, r.bottom),
-                    (r.left, (r.top + r.bottom) / 2),
-                ];
-                let mut hbrush: *mut GpBrush = ptr::null_mut();
-                let mut hpen: *mut GpPen = ptr::null_mut();
-                let _ = GdipCreateSolidFill(0xFFFF_FFFF, &mut hbrush);
-                let _ = GdipCreatePen1(0xFF00_0000, 1.0, UnitPixel, &mut hpen);
-                for (hx, hy) in pts {
-                    if !hbrush.is_null() {
-                        GdipFillRectangle(g, hbrush, (hx - 3) as f32, (hy - 3) as f32, 6.0, 6.0);
-                    }
-                    if !hpen.is_null() {
-                        GdipDrawRectangle(g, hpen, (hx - 3) as f32, (hy - 3) as f32, 6.0, 6.0);
-                    }
-                }
-                if !hbrush.is_null() { GdipDeleteBrush(hbrush); }
-                if !hpen.is_null() { GdipDeletePen(hpen); }
-
-                // Dimension pill above top-left corner ("446x310")
-                let badge = format!("{}x{}", r.width(), r.height());
-                let badge_w = ((badge.len() as f32) * 8.6 + 18.0).max(68.0);
-                let badge_h = 24.0f32;
-                let bx = (r.left as f32).clamp(4.0, (vw as f32) - badge_w - 4.0);
-                let mut by = (r.top as f32) - badge_h - 8.0;
-                if by < 4.0 {
-                    by = (r.top as f32) + 8.0;
-                }
-                let pill_a = ((0.90 * st.ui_reveal.max(0.55)) * 255.0).round().clamp(0.0, 255.0) as u32;
-                fill_round(g, bx, by, badge_w, badge_h, 5.0, (pill_a << 24) | 0x00_141414);
-                draw_pill_cached(g, st, RectF::new(bx, by, badge_w, badge_h), &badge, 0xFF_FFFFFF);
-            }
+            draw_selection_chrome(g, st, sel_raw.normalized(), vw);
         }
 
         draw_toolbars(g, st);
@@ -1939,6 +1892,57 @@ unsafe fn draw_icon(
     if !pen.is_null() {
         GdipDeletePen(pen);
     }
+}
+
+unsafe fn draw_selection_chrome(g: *mut GpGraphics, st: &OverlayState, r: RECT, vw: i32) {
+    if r.width() <= 1 || r.height() <= 1 {
+        return;
+    }
+    let mut pen_blk: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0xFF00_0000, 1.0, UnitPixel, &mut pen_blk) == 0 && !pen_blk.is_null() {
+        GdipDrawRectangle(g, pen_blk, r.left as f32, r.top as f32, r.width() as f32, r.height() as f32);
+        GdipDeletePen(pen_blk);
+    }
+    let mut pen_wht: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0xFFFF_FFFF, 1.0, UnitPixel, &mut pen_wht) == 0 && !pen_wht.is_null() {
+        GdipSetPenDashStyle(pen_wht, DASH_STYLE_DASH);
+        GdipSetPenDashOffset(pen_wht, st.dash_offset);
+        GdipDrawRectangle(g, pen_wht, r.left as f32, r.top as f32, r.width() as f32, r.height() as f32);
+        GdipDeletePen(pen_wht);
+    }
+
+    let pts = [
+        (r.left, r.top), ((r.left + r.right) / 2, r.top), (r.right, r.top),
+        (r.right, (r.top + r.bottom) / 2), (r.right, r.bottom),
+        ((r.left + r.right) / 2, r.bottom), (r.left, r.bottom),
+        (r.left, (r.top + r.bottom) / 2),
+    ];
+    let mut hbrush: *mut GpBrush = ptr::null_mut();
+    let mut hpen: *mut GpPen = ptr::null_mut();
+    let _ = GdipCreateSolidFill(0xFFFF_FFFF, &mut hbrush);
+    let _ = GdipCreatePen1(0xFF00_0000, 1.0, UnitPixel, &mut hpen);
+    for (hx, hy) in pts {
+        if !hbrush.is_null() {
+            GdipFillRectangle(g, hbrush, (hx - 3) as f32, (hy - 3) as f32, 6.0, 6.0);
+        }
+        if !hpen.is_null() {
+            GdipDrawRectangle(g, hpen, (hx - 3) as f32, (hy - 3) as f32, 6.0, 6.0);
+        }
+    }
+    if !hbrush.is_null() { GdipDeleteBrush(hbrush); }
+    if !hpen.is_null() { GdipDeletePen(hpen); }
+
+    let badge = format!("{}x{}", r.width(), r.height());
+    let badge_w = ((badge.len() as f32) * 8.6 + 18.0).max(68.0);
+    let badge_h = 24.0f32;
+    let bx = (r.left as f32).clamp(4.0, (vw as f32) - badge_w - 4.0);
+    let mut by = (r.top as f32) - badge_h - 8.0;
+    if by < 4.0 {
+        by = (r.top as f32) + 8.0;
+    }
+    let pill_a = ((0.90 * st.ui_reveal.max(0.55)) * 255.0).round().clamp(0.0, 255.0) as u32;
+    fill_round(g, bx, by, badge_w, badge_h, 5.0, (pill_a << 24) | 0x00_141414);
+    draw_pill_cached(g, st, RectF::new(bx, by, badge_w, badge_h), &badge, 0xFF_FFFFFF);
 }
 
 unsafe fn draw_toolbars(g: *mut GpGraphics, st: &OverlayState) {
@@ -2955,6 +2959,225 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+pub(crate) fn render_toolbar_preview(path: &str) -> Result<(), String> {
+    let pw = 760i32;
+    let ph = 540i32;
+    let sel = RECT::new(152, 74, 574, 405);
+    let mut bgra = vec![0u8; (pw * ph * 4) as usize];
+    for y in 0..ph {
+        for x in 0..pw {
+            let idx = ((y * pw + x) * 4) as usize;
+            let in_sel = x >= sel.left && x < sel.right && y >= sel.top && y < sel.bottom;
+            let (b, g, r) = if in_sel {
+                let fy = (y - sel.top) as f32 / (sel.bottom - sel.top) as f32;
+                let fx = (x - sel.left) as f32 / (sel.right - sel.left) as f32;
+                (
+                    (34.0 + fy * 14.0 + fx * 6.0) as u8,
+                    (27.0 + fy * 10.0) as u8,
+                    (22.0 + fy * 7.0) as u8,
+                )
+            } else {
+                let fy = y as f32 / ph as f32;
+                ((18.0 + fy * 8.0) as u8, (14.0 + fy * 6.0) as u8, (11.0 + fy * 5.0) as u8)
+            };
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = 255;
+        }
+    }
+
+    fn noop_rect(_: RECT) {}
+    fn noop_u32(_: u32) {}
+    fn noop_notify(_: String, _: String, _: u32) {}
+
+    unsafe {
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(pw, ph, pw * 4, PixelFormat32bppARGB, bgra.as_mut_ptr(), &mut bmp) != 0
+            || bmp.is_null()
+        {
+            return Err("GdipCreateBitmapFromScan0 failed for toolbar preview".into());
+        }
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+            GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+
+            // Subtle mock app card inside the capture region so the overlay reads like real usage
+            fill_round(g, 60.0, 56.0, 640.0, 408.0, 12.0, 0xFF_0E1219);
+            stroke_round(g, RectF::new(60.0, 56.0, 640.0, 408.0), 12.0, 0xFF_1D2430, 1.0);
+            fill_round(g, 92.0, 118.0, 576.0, 48.0, 8.0, 0xFF_131922);
+            fill_round(g, 92.0, 184.0, 320.0, 16.0, 5.0, 0xFF_1B2330);
+            fill_round(g, 92.0, 212.0, 260.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 246.0, 440.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 272.0, 390.0, 12.0, 5.0, 0xFF_161D28);
+            fill_round(g, 92.0, 316.0, 576.0, 112.0, 8.0, 0xFF_131922);
+
+            // Brighten the selected window portion to match the real undimmed region punch-out
+            GdipSetClipRectI(g, sel.left, sel.top, sel.width(), sel.height(), COMBINE_MODE_REPLACE);
+            fill_round(g, 120.0, 86.0, 520.0, 360.0, 10.0, 0xFF_161D28);
+            fill_round(g, 178.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 200.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 222.0, 114.0, 14.0, 14.0, 7.0, 0xFF_334155);
+            fill_round(g, 178.0, 152.0, 366.0, 76.0, 8.0, 0xFF_1E2736);
+            stroke_round(g, RectF::new(178.0, 152.0, 366.0, 76.0), 8.0, 0xFF_2D3A4F, 1.0);
+            fill_round(g, 198.0, 172.0, 180.0, 12.0, 4.0, 0xFF_64748B);
+            fill_round(g, 198.0, 194.0, 290.0, 10.0, 4.0, 0xFF_3E4C63);
+            fill_round(g, 178.0, 252.0, 220.0, 12.0, 4.0, 0xFF_475569);
+            fill_round(g, 178.0, 276.0, 320.0, 10.0, 4.0, 0xFF_334155);
+            fill_round(g, 178.0, 300.0, 270.0, 10.0, 4.0, 0xFF_334155);
+            fill_round(g, 178.0, 340.0, 160.0, 38.0, 7.0, 0xFF_2563EB);
+            fill_round(g, 354.0, 340.0, 190.0, 38.0, 7.0, 0xFF_1E2736);
+            GdipResetClip(g);
+
+            let (pill_fam, pill_font) = create_geist_font(13.5, true);
+            let mut pill_fmt: *mut GpStringFormat = ptr::null_mut();
+            if GdipCreateStringFormat(0, 0, &mut pill_fmt) == 0 && !pill_fmt.is_null() {
+                GdipSetStringFormatAlign(pill_fmt, StringAlignmentCenter);
+                GdipSetStringFormatLineAlign(pill_fmt, StringAlignmentCenter);
+            }
+            let (tooltip_fam, tooltip_font) = create_geist_font(TT_LABEL_FONT_PX, true);
+            let mut tooltip_key_font: *mut GpFont = ptr::null_mut();
+            if !tooltip_fam.is_null()
+                && GdipCreateFont(tooltip_fam, TT_KEY_FONT_PX, FontStyleBold, UnitPixel, &mut tooltip_key_font) != 0
+            {
+                tooltip_key_font = ptr::null_mut();
+            }
+            let tooltip_fmt = create_typographic_format();
+            if !tooltip_fmt.is_null() {
+                GdipSetStringFormatAlign(tooltip_fmt, StringAlignmentCenter);
+                GdipSetStringFormatLineAlign(tooltip_fmt, StringAlignmentCenter);
+            }
+
+            let mut st = OverlayState {
+                hwnd: 0,
+                owner_hwnd: 0,
+                capture: DesktopCapture::empty(pw, ph),
+                sel: Some(sel),
+                drag: DragMode::None,
+                drag_start: (0, 0),
+                sel_origin: sel,
+                tool: Tool::Arrow,
+                custom_color: 0xFFFF_3B30,
+                color_picker_open: false,
+                color_picker_anim: 0.0,
+                color_hover: None,
+                annotations: vec![
+                    Annotation::Rect {
+                        start: (190.0, 162.0),
+                        end: (502.0, 218.0),
+                        color: 0xFF3B_82F6,
+                        width: 4.0,
+                    },
+                    Annotation::Arrow {
+                        start: (442.0, 278.0),
+                        end: (382.0, 222.0),
+                        color: 0xFFFF_3B30,
+                        width: 4.0,
+                    },
+                    Annotation::Text {
+                        pos: (388.0, 284.0),
+                        text: "Highlight".into(),
+                        color: 0xFFFF_3B30,
+                        size: 24.0,
+                    },
+                ],
+                ann_anim: Vec::new(),
+                active_ann: None,
+                buttons: Vec::new(),
+                hover_btn: Some(1),
+                hover_anim: [0.0; 20],
+                tooltip_spec: None,
+                tooltip_rect: RECT::default(),
+                tooltip_anim: 0.0,
+                ui_reveal: 1.0,
+                dash_offset: 0.0,
+                last_frame: Instant::now(),
+                last_paint: Instant::now(),
+                text_size: DEFAULT_TEXT_SIZE,
+                stroke_size: 4,
+                marker_size: DEFAULT_MARKER_SIZE,
+                text_active: false,
+                text_pos: (0.0, 0.0),
+                text_buf: String::new(),
+                text_cursor: 0,
+                text_blink: 0.0,
+                pending_surrogate: None,
+                hover_text: None,
+                drag_text_idx: None,
+                drag_text_origin: (0.0, 0.0),
+                drag_text_size: (0.0, 0.0),
+                pill_fam,
+                pill_font,
+                pill_fmt,
+                tooltip_fam,
+                tooltip_font,
+                tooltip_key_font,
+                tooltip_fmt,
+                bb_dc: 0,
+                bb_bmp: 0,
+                bb_old: 0,
+                src_dc: 0,
+                src_old: 0,
+                dirty_pending: false,
+                dirty_rect: None,
+                prev_ui_rect: None,
+                save_format: SaveFormat::Png,
+                _jpeg_quality: 100,
+                save_dir: String::new(),
+                on_selection_saved: noop_rect,
+                on_color_changed: noop_u32,
+                on_text_size_changed: noop_u32,
+                on_stroke_size_changed: noop_u32,
+                on_marker_size_changed: noop_u32,
+                on_notify: noop_notify,
+                closing: false,
+            };
+            st.hover_anim[1] = 1.0;
+
+            compute_layout(&mut st);
+            render_annotations(g, &st.annotations, 0.0, 0.0);
+            draw_selection_chrome(g, &st, sel, pw);
+            draw_toolbars(g, &st);
+
+            if let Some(save_btn) = st.buttons.iter().find(|b| b.kind == ButtonKind::Save) {
+                let spec = TooltipSpec { label: "Save", keys: &["Ctrl", "S"], swatch: None };
+                let (tw, th) = measure_tooltip_on_graphics(
+                    g,
+                    st.tooltip_font,
+                    st.tooltip_key_font,
+                    st.tooltip_fmt,
+                    spec,
+                    TextRenderingHintAntiAliasGridFit,
+                );
+                let mon = RECT::new(0, 0, pw, ph);
+                let tt_rect = compute_tooltip_rect(save_btn.rect, TooltipSide::Below, (tw, th), sel, mon, None, 10);
+                draw_tooltip_pill(
+                    g,
+                    TooltipFonts { label: st.tooltip_font, key: st.tooltip_key_font, fmt: st.tooltip_fmt },
+                    tt_rect,
+                    spec,
+                    1.0,
+                    TextRenderingHintAntiAliasGridFit,
+                );
+            }
+
+            if !st.tooltip_fmt.is_null() { GdipDeleteStringFormat(st.tooltip_fmt); }
+            if !st.tooltip_key_font.is_null() { GdipDeleteFont(st.tooltip_key_font); }
+            if !st.tooltip_font.is_null() { GdipDeleteFont(st.tooltip_font); }
+            if !st.tooltip_fam.is_null() { GdipDeleteFontFamily(st.tooltip_fam); }
+            if !st.pill_fmt.is_null() { GdipDeleteStringFormat(st.pill_fmt); }
+            if !st.pill_font.is_null() { GdipDeleteFont(st.pill_font); }
+            if !st.pill_fam.is_null() { GdipDeleteFontFamily(st.pill_fam); }
+            GdipDeleteGraphics(g);
+        }
+        GdipDisposeImage(bmp);
+    }
+
+    save_bgra_to_file_with_quality(&bgra, pw, ph, path, 100)
 }
 
 #[cfg(test)]
