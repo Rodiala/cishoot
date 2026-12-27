@@ -14,6 +14,9 @@
   </a>
   <img src="https://img.shields.io/badge/platform-Windows-1E1E26" alt="Windows">
   <img src="https://img.shields.io/badge/dependencies-0_crates-31313E" alt="Zero crates">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-GPL--3.0-34D399" alt="GPL-3.0 license">
+  </a>
 </p>
 
 ---
@@ -98,3 +101,7 @@ ISCC.exe installer\cishot.iss
 
 - Release highlights live in [CHANGELOG.md](CHANGELOG.md) and populate both GitHub Releases and the Preferences **What's new** card.
 - Bundled `Geist` font files in `assets/fonts/` are licensed under the SIL Open Font License ([OFL.txt](assets/fonts/OFL.txt)).
+
+## License
+
+Copyright (C) 2026 Rodiala. Licensed under the [GNU GPL v3.0](LICENSE).
